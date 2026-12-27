@@ -2566,10 +2566,6 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
         RtlZeroMemory(fcb->hash_ptrs_uc, sizeof(LIST_ENTRY*) * 256);
     }
 
-    fcb->deleted = false;
-
-    fileref->created = true;
-
     fcb->subvol->root_item.ctransid = Vcb->superblock.generation;
     fcb->subvol->root_item.ctime = now;
 
@@ -2665,6 +2661,12 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
 
         return Status;
     }
+
+    // Don't do this until we have a name: the fcb is already on the dirty list, so if
+    // we'd bailed out above it would be flushed as an inode without any references.
+
+    fcb->deleted = false;
+    fileref->created = true;
 
     fileref->parent = parfileref;
     fileref->dc = dc;
