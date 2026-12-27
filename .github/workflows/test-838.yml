@@ -29,7 +29,7 @@ jobs:
   windows:
     needs: image
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +54,10 @@ jobs:
         with:
           name: image
           path: disk
-      - run: ./ci/test838/run.ps1 -Image disk/fs.vhdx -OutDir disk
+      - run: Copy-Item disk/fs.vhdx image.vhdx   # a clean copy for the test suite
+      - name: Workload
+        timeout-minutes: 30
+        run: ./ci/test838/run.ps1 -Image disk/fs.vhdx -OutDir disk -Variant ${{ matrix.variant }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -66,29 +69,13 @@ jobs:
       - name: Project's own test suite
         if: success()
         continue-on-error: true
-        timeout-minutes: 15
-        run: |
-          if (-not (Test-Path build/test.exe)) { Write-Host 'test.exe was not built'; exit 0 }
-          Copy-Item disk/fs.vhdx suite.vhdx
-          $img = (Resolve-Path suite.vhdx).Path
-          Mount-DiskImage $img | Out-Null
-          $vol = $null
-          foreach ($i in 1..60) {
-            $vol = Get-CimInstance Win32_Volume | Where-Object FileSystem -eq 'Btrfs' | Select-Object -First 1
-            if ($vol) { break }
-            Start-Sleep 1
-          }
-          if (-not $vol) { throw 'the btrfs volume never appeared' }
-          $drive = $vol.DriveLetter
-          if (-not $drive) { mountvol.exe S: $vol.DeviceID; $drive = 'S:' }
-          ./build/test.exe "$drive\" | Tee-Object suite.txt
-          . ./ci/test838/annotate.ps1
-          Write-Annotation notice 'Test suite, last lines' (Get-Content suite.txt | Select-Object -Last 40)
+        timeout-minutes: 30
+        run: ./ci/test838/suite.ps1 -Image image.vhdx -OutDir suite
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: suite-${{ matrix.variant }}
-          path: suite.txt
+          path: suite
           if-no-files-found: ignore
           retention-days: 3
 
@@ -115,8 +102,8 @@ jobs:
       - name: Compare the project's own test suite
         run: |
           mkdir -p logs
-          diff <(tr -d '\r' < suites/suite-original/suite.txt) <(tr -d '\r' < suites/suite-patched/suite.txt) > logs/suite-diff.txt || true
-          bash ci/test838/annotate.sh notice 'Suite: original < > patched' logs/suite-diff.txt
+          python3 ci/test838/compare-suites.py suites > logs/suite-diff.txt 2>&1 || true
+          bash ci/test838/annotate.sh notice 'Test suite comparison' logs/suite-diff.txt
       - name: Check both disks
         run: |
           row() { sudo bash ci/test838/check-image.sh "$1" "results/result-$1" logs; }

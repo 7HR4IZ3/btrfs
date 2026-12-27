@@ -1,6 +1,6 @@
 # Loads the freshly built driver on a throwaway CI machine and hammers a test image with it.
 # NEVER run this on a real PC: it replaces the installed driver and trusts a throwaway certificate.
-param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$OutDir)
+param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$OutDir, [string]$Variant = 'patched')
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This script only runs on GitHub Actions.' }
 . "$PSScriptRoot\annotate.ps1"
@@ -99,10 +99,15 @@ Step 'big files, all deleted'    { [Stress]::Big("$w\Big1", 8, 150, $false) }
 Step 'race: create same name'    { [Stress]::RaceCreate("$w\Race", 8, 2000) }
 Step 'race: open or create'      { [Stress]::RaceOpen("$w\RaceOpen", 8, 2000) }
 Step 'race: replace same name'   { [Stress]::RaceReplace("$w\Replace", 8, 500) }
+Step 'race: write and close'     { [Stress]::RaceWrite("$w\RaceWrite", 4, 8, 5000) }
+Step 'race: preallocate'         { [Stress]::RacePrealloc("$w\RacePrealloc", 8, 500) }
+Step 'preallocate and delete'    { [Stress]::PreallocDelete("$w\Prealloc", 300) }
 Step 'shared: empty snapshot'    { [Stress]::Shared("$drive\snap", 1) }
 Step 'shared: empty original'    { [Stress]::Shared("$drive\work", 1) }
 Step 'big files, one kept'       { [Stress]::Big("$w\Big2", 8, 150, $true) }
 Step 'churn 2'                   { [Stress]::Churn("$w\Churn2", 4, 1500, 100) }
+# The original driver returns from this race with a lock still held, so it would only hang
+if ($Variant -ne 'original') { Step 'race: create stream' { [Stress]::RaceStream("$w\RaceStream", 8, 1000) } }
 
 [Stress]::ErrorReport() | Tee-Object $log -Append | Out-Host
 $n = [Stress]::Manifest($w, "$OutDir\manifest.sha256")

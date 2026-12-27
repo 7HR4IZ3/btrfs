@@ -6,12 +6,50 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 public static class Stress {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool MoveFileExW(string from, string to, uint flags);
 
     const uint MOVEFILE_REPLACE_EXISTING = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct UnicodeString { public ushort Length, MaximumLength; public IntPtr Buffer; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ObjectAttributes {
+        public int Length; public IntPtr RootDirectory, ObjectName; public uint Attributes;
+        public IntPtr SecurityDescriptor, SecurityQualityOfService;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct IoStatusBlock { public IntPtr Status, Information; }
+
+    [DllImport("ntdll.dll")]
+    static extern int NtCreateFile(out SafeFileHandle handle, uint access, ref ObjectAttributes oa, out IoStatusBlock iosb,
+                                   ref long allocationSize, uint attributes, uint share, uint disposition, uint options,
+                                   IntPtr ea, uint eaLength);
+
+    // Open-or-create for writing, sharing everything. Unlike FileStream this can preallocate, and allows streams.
+    static FileStream NtOpenIf(string path, long allocationSize) {
+        string nt = "\\??\\" + path;
+        IntPtr buf = Marshal.StringToHGlobalUni(nt), name = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
+        try {
+            var us = new UnicodeString();
+            us.Length = (ushort)(nt.Length * 2); us.MaximumLength = us.Length; us.Buffer = buf;
+            Marshal.StructureToPtr(us, name, false);
+
+            var oa = new ObjectAttributes();
+            oa.Length = Marshal.SizeOf(typeof(ObjectAttributes)); oa.ObjectName = name; oa.Attributes = 0x40; // case-insensitive
+
+            SafeFileHandle h; IoStatusBlock iosb;
+            // GENERIC_WRITE | SYNCHRONIZE, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+            int status = NtCreateFile(out h, 0x40100000, ref oa, out iosb, ref allocationSize, 0x80, 7, 3, 0x60, IntPtr.Zero, 0);
+            if (status < 0) throw new IOException("NtCreateFile", status);
+            return new FileStream(h, FileAccess.Write);
+        } finally { Marshal.FreeHGlobal(name); Marshal.FreeHGlobal(buf); }
+    }
 
     static int errors;
     static readonly Dictionary<string, int> errorKinds = new Dictionary<string, int>();
@@ -44,10 +82,17 @@ public static class Stress {
             var t = new Thread(delegate() {
                 try { body(id); } catch (Exception e) { Note("thread", e); }
             });
+            t.IsBackground = true;
             t.Start();
             threads.Add(t);
         }
-        foreach (var t in threads) t.Join();
+
+        // nothing here should take minutes, so if it does then the driver has locked up
+        var end = DateTime.UtcNow.AddMinutes(8);
+        foreach (var t in threads) {
+            var left = end - DateTime.UtcNow;
+            if (!t.Join(left > TimeSpan.Zero ? left : TimeSpan.Zero)) throw new TimeoutException("a thread is stuck in the driver");
+        }
     }
 
     static byte[] RandomBytes(Random r, int len) {
@@ -146,6 +191,7 @@ public static class Stress {
     public static string RaceOpen(string dir, int threads, int rounds) {
         Directory.CreateDirectory(dir);
         int failed = 0;
+        var wrote = new bool[rounds, threads];
 
         using (var barrier = new Barrier(threads)) {
             RunThreads(threads, delegate(int id) {
@@ -158,6 +204,7 @@ public static class Stress {
                             f.Position = id;
                             f.WriteByte((byte)(id + 1));
                         }
+                        wrote[i, id] = true;
                     } catch (Exception e) {
                         Interlocked.Increment(ref failed);
                         Note("race open", e);
@@ -176,7 +223,129 @@ public static class Stress {
             if (!ok) wrong++;
         }
 
-        return "rounds=" + rounds + " files=" + files + " failed_opens=" + failed + " wrong_contents=" + wrong;
+        return "rounds=" + rounds + " files=" + files + " failed_opens=" + failed + " wrong_contents=" + wrong
+               + " lost_writes=" + CountLost(wrote, delegate(int i) { return File.ReadAllBytes(Path.Combine(dir, "Open_" + i + ".Tmp")); });
+    }
+
+    // How many bytes are missing whose writer was told that all went well?
+    static int CountLost(bool[,] wrote, Func<int, byte[]> read) {
+        int lost = 0;
+        for (int i = 0; i < wrote.GetLength(0); i++) {
+            byte[] b;
+            try { b = read(i); } catch (Exception e) { Note("read back", e); b = new byte[0]; }
+            for (int id = 0; id < wrote.GetLength(1); id++)
+                if (wrote[i, id] && (b.Length <= id || b[id] != id + 1)) lost++;
+        }
+        return lost;
+    }
+
+    // The same, but asking for space up front. The losers must give theirs back.
+    public static string RacePrealloc(string dir, int threads, int rounds) {
+        Directory.CreateDirectory(dir);
+        return RaceNt(dir, threads, rounds, 256 << 10, "");
+    }
+
+    // The same, on a stream of a file that doesn't exist yet. Locks up the original driver.
+    public static string RaceStream(string dir, int threads, int rounds) {
+        Directory.CreateDirectory(dir);
+        return RaceNt(dir, threads, rounds, 0, ":Stream");
+    }
+
+    static string RaceNt(string dir, int threads, int rounds, long alloc, string suffix) {
+        int failed = 0;
+        var wrote = new bool[rounds, threads];
+
+        using (var barrier = new Barrier(threads)) {
+            RunThreads(threads, delegate(int id) {
+                for (int i = 0; i < rounds; i++) {
+                    barrier.SignalAndWait();
+                    try {
+                        string name = (id % 2 == 0 ? "Nt_" + i + ".Tmp" + suffix : "NT_" + i + ".TMP" + suffix.ToUpperInvariant());
+                        using (var f = NtOpenIf(dir + "\\" + name, alloc)) {
+                            f.Position = id;
+                            f.WriteByte((byte)(id + 1));
+                        }
+                        wrote[i, id] = true;
+                    } catch (Exception e) {
+                        Interlocked.Increment(ref failed);
+                        Note("race nt" + suffix, e);
+                    }
+                }
+            });
+        }
+
+        return "rounds=" + rounds + " files=" + Directory.GetFiles(dir).Length + " failed_opens=" + failed
+               + " lost_writes=" + CountLost(wrote, delegate(int i) {
+                   using (var h = CreateFileW(dir + "\\Nt_" + i + ".Tmp" + suffix, 0x80000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+                       if (h.IsInvalid) throw new IOException("CreateFile", Marshal.GetHRForLastWin32Error());
+                       using (var f = new FileStream(h, FileAccess.Read)) {
+                           var b = new byte[threads];
+                           int n = f.Read(b, 0, threads);
+                           Array.Resize(ref b, n);
+                           return b;
+                       }
+                   }
+               });
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+
+    // Threads keep opening, writing one byte to and closing the same few files, so that one is often
+    // closing its last handle just as another starts to write.
+    public static string RaceWrite(string dir, int files, int threads, int rounds) {
+        Directory.CreateDirectory(dir);
+        int failed = 0, lost = 0;
+        var wrote = new bool[threads, rounds];
+
+        for (int i = 0; i < files; i++)
+            File.WriteAllBytes(Path.Combine(dir, "Write_" + i + ".Bin"), new byte[threads * rounds]);
+
+        RunThreads(threads, delegate(int id) {
+            for (int i = 0; i < rounds; i++) {
+                try {
+                    using (var f = new FileStream(Path.Combine(dir, "Write_" + (i % files) + ".Bin"), FileMode.Open,
+                                                  FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) {
+                        f.Position = id * rounds + i;
+                        f.WriteByte(1);
+                    }
+                    wrote[id, i] = true;
+                } catch (Exception e) {
+                    Interlocked.Increment(ref failed);
+                    Note("race write", e);
+                }
+            }
+        });
+
+        for (int n = 0; n < files; n++) {
+            var b = File.ReadAllBytes(Path.Combine(dir, "Write_" + n + ".Bin"));
+            for (int id = 0; id < threads; id++)
+                for (int i = n; i < rounds; i += files)
+                    if (wrote[id, i] && b[id * rounds + i] != 1) lost++;
+        }
+
+        return "writes=" + (threads * rounds) + " failed_opens=" + failed + " lost_writes=" + lost;
+    }
+
+    // Files given more space than they use, some of them emptied again, then all deleted.
+    public static string PreallocDelete(string dir, int files) {
+        Directory.CreateDirectory(dir);
+        for (int i = 0; i < files; i++) {
+            try {
+                using (var f = NtOpenIf(dir + "\\Prealloc_" + i + ".Part", 1 << 20)) {
+                    f.Write(new byte[5000], 0, 5000);
+                    f.Flush();
+                    if (i % 2 == 0) f.SetLength(0);
+                }
+            } catch (Exception e) { Note("prealloc", e); }
+        }
+
+        Thread.Sleep(7000); // let a transaction commit before deleting
+
+        for (int i = 0; i < files; i++) {
+            try { File.Delete(Path.Combine(dir, "Prealloc_" + i + ".Part")); } catch (Exception e) { Note("prealloc delete", e); }
+        }
+        return "files=" + files;
     }
 
     // Threads replace the same few files by writing a temp file and renaming it over the top.
