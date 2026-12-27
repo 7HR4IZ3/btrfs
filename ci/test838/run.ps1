@@ -14,39 +14,46 @@ New-Item $OutDir -ItemType Directory -Force | Out-Null
 $svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\btrfs'
 $installed = "$env:SystemRoot\System32\drivers\btrfs.sys"
 
-# --- install the official package (for its INFs), then swap in our own btrfs.sys before it is started
-$pkg = "$env:RUNNER_TEMP\pkg"
-Invoke-WebRequest 'https://github.com/maharmstone/btrfs/releases/download/v1.10/btrfs-1.10.zip' -OutFile "$pkg.zip"
-if ((Get-FileHash "$pkg.zip").Hash -ne '82303494B4FD4C23AD7C6FD69A886CB1A317A0293EE6E283B7C009117133B0C3') { throw 'release zip hash mismatch' }
-Expand-Archive "$pkg.zip" $pkg -Force
-
-function Add-TrustedCert($Cert, [string[]]$Stores) {
-    foreach ($s in $Stores) {
-        $store = [Security.Cryptography.X509Certificates.X509Store]::new($s, 'LocalMachine')
-        $store.Open('ReadWrite'); $store.Add($Cert); $store.Close()
-    }
+# --- make a driver package from our build. The official installer is no use here, as it starts its own btrfs.sys.
+function Invoke-Tool([string]$Exe) {
+    $out = & $Exe @args 2>&1 | Out-String
+    Write-Host $out
+    if ($LASTEXITCODE -ne 0) { throw "$(Split-Path $Exe -Leaf) failed ($LASTEXITCODE): $out" }
 }
-Add-TrustedCert (Get-AuthenticodeSignature "$pkg\amd64\btrfs.sys").SignerCertificate @('TrustedPublisher')
-
-$p = Start-Process rundll32.exe -PassThru -ArgumentList "setupapi.dll,InstallHinfSection DefaultInstall 128 $pkg\btrfs.inf"
-if (-not $p.WaitForExit(120000)) { Write-Host '::warning::driver installer still running after 120s'; $p.Kill() }
-
-if (-not (Get-ItemProperty $svc -ErrorAction Ignore).ImagePath) {
-    Write-Host '::warning::INF install did not register the service; creating it directly'
-    sc.exe create btrfs type= filesys start= demand binPath= "$installed"
-    if ($LASTEXITCODE -ne 0) { throw 'could not create the service' }
+function Find-KitTool([string]$Name) {
+    $t = Get-Item "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\$Name" | Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
+    if (-not $t) { throw "$Name not found" }
+    $t.FullName
 }
 
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Throwaway CI test signing' -CertStoreLocation Cert:\LocalMachine\My
-Add-TrustedCert $cert @('Root', 'TrustedPublisher')
-$sig = Set-AuthenticodeSignature build\btrfs.sys -Certificate $cert -HashAlgorithm SHA256
-if ($sig.Status -ne 'Valid') { throw "signing: $($sig.StatusMessage)" }
+foreach ($s in 'Root', 'TrustedPublisher') {
+    $store = [Security.Cryptography.X509Certificates.X509Store]::new($s, 'LocalMachine')
+    $store.Open('ReadWrite'); $store.Add($cert); $store.Close()
+}
 
-Copy-Item build\btrfs.sys $installed -Force
+$pkg = "$env:RUNNER_TEMP\pkg"
+New-Item "$pkg\amd64" -ItemType Directory -Force | Out-Null
+Copy-Item build\btrfs.sys "$pkg\amd64\"
+Copy-Item src\btrfs-vol.inf $pkg
+$signtool = Find-KitTool signtool.exe
+Invoke-Tool $signtool sign /sm /s My /sha1 $cert.Thumbprint /fd SHA256 "$pkg\amd64\btrfs.sys"
+
+# src/btrfs.cdf, cut down to the files we have
+$keep = Get-Content src\btrfs.cdf | Where-Object { $_ -notmatch '^<HASH>' -or $_ -match '^<HASH>(btrfs-vol\.inf|amd64_btrfs\.sys)' }
+$keep | Set-Content "$pkg\btrfs.cdf" -Encoding ascii
+Push-Location $pkg
+Invoke-Tool (Find-KitTool makecat.exe) -v btrfs.cdf
+Invoke-Tool $signtool sign /sm /s My /sha1 $cert.Thumbprint /fd SHA256 btrfs.cat
+Pop-Location
+Invoke-Tool pnputil.exe /add-driver "$pkg\btrfs-vol.inf"
+
+# --- the service, with the same settings as the official installer
+Copy-Item "$pkg\amd64\btrfs.sys" $installed
+Invoke-Tool sc.exe create btrfs type= kernel start= system error= normal group= 'File System' binPath= '\SystemRoot\System32\drivers\btrfs.sys'
 New-ItemProperty $svc -Name FlushInterval -PropertyType DWord -Value 5 -Force | Out-Null   # more commits, more chances to go wrong
-sc.exe start btrfs
-if ($LASTEXITCODE -ne 0) { bcdedit.exe /enum '{current}'; throw "driver did not start ($LASTEXITCODE)" }
-if ((Get-FileHash $installed).Hash -ne (Get-FileHash build\btrfs.sys).Hash) { throw 'the loaded driver is not the one we built' }
+Invoke-Tool sc.exe start btrfs
+if ((Get-FileHash $installed).Hash -ne (Get-FileHash "$pkg\amd64\btrfs.sys").Hash) { throw 'the installed driver is not the one we built' }
 
 # --- attach the image
 $Image = (Resolve-Path $Image).Path
@@ -58,7 +65,13 @@ foreach ($i in 1..60) {
     Start-Sleep 1
 }
 if (-not $vol) {
-    Get-Disk | Format-Table; Get-CimInstance Win32_Volume | Format-Table DeviceID, DriveLetter, FileSystem
+    $d = @(Get-Disk | Format-Table Number, FriendlyName, PartitionStyle, OperationalStatus, IsOffline, IsReadOnly -AutoSize | Out-String)
+    $d += Get-CimInstance Win32_Volume | Format-Table DeviceID, DriveLetter, FileSystem -AutoSize | Out-String -Width 200
+    $d += Get-PnpDevice | Where-Object InstanceId -match 'btrfs' | Format-Table Status, Problem, InstanceId -AutoSize | Out-String -Width 200
+    $d += sc.exe query btrfs
+    Write-Annotation warning 'Disk state' $d
+    $s = Get-Content "$env:SystemRoot\INF\setupapi.dev.log" -ErrorAction Ignore | Select-String -Pattern 'btrfs|^!' | Select-Object -Last 40 | ForEach-Object Line
+    Write-Annotation warning 'Device install log' $s
     throw 'the btrfs volume never appeared'
 }
 if (-not $vol.DriveLetter) {
