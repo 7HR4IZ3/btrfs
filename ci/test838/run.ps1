@@ -97,6 +97,7 @@ Step 'shared: change original'   { [Stress]::Shared("$drive\work", 0) }
 Step 'churn 1'                   { [Stress]::Churn("$w\Churn", 4, 1500, 1) }
 Step 'big files, all deleted'    { [Stress]::Big("$w\Big1", 8, 150, $false) }
 Step 'race: create same name'    { [Stress]::RaceCreate("$w\Race", 8, 2000) }
+Step 'race: open or create'      { [Stress]::RaceOpen("$w\RaceOpen", 8, 2000) }
 Step 'race: replace same name'   { [Stress]::RaceReplace("$w\Replace", 8, 500) }
 Step 'shared: empty snapshot'    { [Stress]::Shared("$drive\snap", 1) }
 Step 'shared: empty original'    { [Stress]::Shared("$drive\work", 1) }

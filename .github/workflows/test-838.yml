@@ -104,20 +104,36 @@ jobs:
         with:
           pattern: result-*
           path: results
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: results/result-untouched
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: suite-*
+          path: suites
+      - name: Compare the project's own test suite
+        run: |
+          mkdir -p logs
+          diff <(tr -d '\r' < suites/suite-original/suite.txt) <(tr -d '\r' < suites/suite-patched/suite.txt) > logs/suite-diff.txt || true
+          bash ci/test838/annotate.sh notice 'Suite: original < > patched' logs/suite-diff.txt
       - name: Check both disks
         run: |
           row() { sudo bash ci/test838/check-image.sh "$1" "results/result-$1" logs; }
-          original=0; patched=0
+          original=0; patched=0; untouched=0
           {
             echo '| driver | btrfs check | block group used / free space | duplicate names | data | Linux writing |'
             echo '|---|---|---|---|---|---|'
           } > summary.md
+          row untouched >> summary.md || untouched=1
           row original >> summary.md || original=1
           row patched >> summary.md || patched=1
           {
             echo
             if grep -q 'no result' summary.md; then
               echo 'At least one driver was not fully tested, so there is no verdict.'
+            elif [ $untouched -ne 0 ]; then
+              echo 'Even the disk that Windows never touched failed, so the checks themselves are wrong.'
             elif [ $original -eq 0 ]; then
               echo 'The original driver came out clean, so this run did **not** reproduce #838. A clean patched result proves nothing yet.'
             elif [ $patched -eq 0 ]; then
@@ -131,7 +147,7 @@ jobs:
           } >> summary.md
           cat summary.md | tee -a "$GITHUB_STEP_SUMMARY"
           bash ci/test838/annotate.sh notice Summary summary.md
-          for v in original patched; do
+          for v in untouched original patched; do
             for l in check check-lowmem duplicates dmesg; do
               bash ci/test838/annotate.sh notice "$v $l" "logs/$v-$l.txt"
             done

@@ -142,6 +142,43 @@ public static class Stress {
         return "rounds=" + rounds + " several_winners=" + several + " no_winner=" + none;
     }
 
+    // Many threads open-or-create the same new name at once, in two spellings. All must succeed, on one file.
+    public static string RaceOpen(string dir, int threads, int rounds) {
+        Directory.CreateDirectory(dir);
+        int failed = 0;
+
+        using (var barrier = new Barrier(threads)) {
+            RunThreads(threads, delegate(int id) {
+                for (int i = 0; i < rounds; i++) {
+                    barrier.SignalAndWait();
+                    try {
+                        string name = (id % 2 == 0 ? "Open_" : "OPEN_") + i + ".Tmp";
+                        using (var f = new FileStream(Path.Combine(dir, name), FileMode.OpenOrCreate,
+                                                      FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) {
+                            f.Position = id;
+                            f.WriteByte((byte)(id + 1));
+                        }
+                    } catch (Exception e) {
+                        Interlocked.Increment(ref failed);
+                        Note("race open", e);
+                    }
+                }
+            });
+        }
+
+        // every thread wrote its own byte, so one shared file must hold all of them
+        int files = 0, wrong = 0;
+        foreach (string fn in Directory.GetFiles(dir)) {
+            files++;
+            var b = File.ReadAllBytes(fn);
+            bool ok = b.Length == threads;
+            for (int i = 0; ok && i < threads; i++) ok = b[i] == i + 1;
+            if (!ok) wrong++;
+        }
+
+        return "rounds=" + rounds + " files=" + files + " failed_opens=" + failed + " wrong_contents=" + wrong;
+    }
+
     // Threads replace the same few files by writing a temp file and renaming it over the top.
     public static void RaceReplace(string dir, int threads, int rounds) {
         Directory.CreateDirectory(dir);
