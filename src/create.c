@@ -2231,7 +2231,7 @@ end:
 
 static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr_->fcb_lock) _In_ device_extension* Vcb, _In_ PUNICODE_STRING fpus,
                              _In_ file_ref* parfileref, _In_ ULONG options, _In_reads_bytes_opt_(ealen) FILE_FULL_EA_INFORMATION* ea, _In_ ULONG ealen,
-                             _Out_ file_ref** pfr, bool case_sensitive, _In_ LIST_ENTRY* rollback) {
+                             _Out_ file_ref** pfr, bool case_sensitive, _In_opt_ PFILE_OBJECT FileObject, _In_ LIST_ENTRY* rollback) {
     NTSTATUS Status;
     fcb* fcb;
     ULONG utf8len;
@@ -2247,13 +2247,18 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     dir_child* dc;
     ANSI_STRING utf8as;
     LIST_ENTRY* lastle = NULL;
-    file_ref* existing_fileref = NULL;
+    dir_child* existing_dc = NULL;
 #ifdef DEBUG_FCB_REFCOUNTS
     LONG rc;
 #endif
 
     if (parfileref->fcb == Vcb->dummy_fcb)
         return STATUS_ACCESS_DENIED;
+
+    // the directory's own flag counts too, as it does in open_fileref
+
+    if (parfileref->fcb->case_sensitive)
+        case_sensitive = true;
 
     if (options & FILE_DIRECTORY_FILE && IrpSp->Parameters.Create.FileAttributes & FILE_ATTRIBUTE_TEMPORARY)
         return STATUS_INVALID_PARAMETER;
@@ -2584,7 +2589,7 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
                 dc = CONTAINING_RECORD(le, dir_child, list_entry_hash);
 
                 if (dc->hash == dc_hash && dc->name.Length == fpus->Length && RtlCompareMemory(dc->name.Buffer, fpus->Buffer, fpus->Length) == fpus->Length) {
-                    existing_fileref = dc->fileref;
+                    existing_dc = dc;
                     break;
                 } else if (dc->hash > dc_hash)
                     break;
@@ -2618,7 +2623,7 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
                 dc = CONTAINING_RECORD(le, dir_child, list_entry_hash_uc);
 
                 if (dc->hash_uc == dc_hash && dc->name_uc.Length == fpusuc.Length && RtlCompareMemory(dc->name_uc.Buffer, fpusuc.Buffer, fpusuc.Length) == fpusuc.Length) {
-                    existing_fileref = dc->fileref;
+                    existing_dc = dc;
                     break;
                 } else if (dc->hash_uc > dc_hash)
                     break;
@@ -2630,8 +2635,14 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
         ExFreePool(fpusuc.Buffer);
     }
 
-    if (existing_fileref) {
+    if (existing_dc) {
         ExReleaseResourceLite(&parfileref->fcb->nonpaged->dir_children_lock);
+
+        // Give back any space we preallocated. The caller might go on to open the existing
+        // file successfully, in which case it wouldn't do the rollback for us.
+
+        do_rollback(Vcb, rollback);
+
         reap_fileref(Vcb, fileref);
 
         ExAcquireResourceExclusiveLite(parfileref->fcb->Header.Resource, true);
@@ -2640,8 +2651,13 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
 
         ExFreePool(utf8);
 
-        increase_fileref_refcount(existing_fileref);
-        *pfr = existing_fileref;
+        // fileref_lock is held, so existing_dc can't go away
+
+        Status = open_fileref_child(Vcb, parfileref, &existing_dc->name, true, true, false, pool_type, pfr, Irp);
+        if (!NT_SUCCESS(Status)) {
+            ERR("open_fileref_child returned %08lx\n", Status);
+            return Status;
+        }
 
         return STATUS_OBJECT_NAME_COLLISION;
     }
@@ -2668,6 +2684,13 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     fcb->deleted = false;
     fileref->created = true;
 
+    // Do this while nobody else can open the file, otherwise we'd wipe out their share access.
+
+    if (FileObject) {
+        IoSetShareAccess(IrpSp->Parameters.Create.SecurityContext->DesiredAccess, IrpSp->Parameters.Create.ShareAccess,
+                         FileObject, &fcb->share_access);
+    }
+
     fileref->parent = parfileref;
     fileref->dc = dc;
     dc->fileref = fileref;
@@ -2691,10 +2714,10 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
 }
 
 static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lock_held_(_Curr_->fcb_lock) device_extension* Vcb,
-                              file_ref** pfileref, file_ref** pparfileref, PUNICODE_STRING fpus, PUNICODE_STRING stream, PIRP Irp,
+                              file_ref** pfileref, file_ref* parfileref, PUNICODE_STRING fpus, PUNICODE_STRING stream, PIRP Irp,
                               ULONG options, POOL_TYPE pool_type, bool case_sensitive, LIST_ENTRY* rollback) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
-    file_ref *fileref, *newpar, *parfileref;
+    file_ref *fileref, *newpar;
     fcb* fcb;
     static const char xapref[] = "user.";
     static const WCHAR DOSATTRIB[] = L"DOSATTRIB";
@@ -2716,8 +2739,6 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
 
     TRACE("fpus = %.*S\n", (int)(fpus->Length / sizeof(WCHAR)), fpus->Buffer);
     TRACE("stream = %.*S\n", (int)(stream->Length / sizeof(WCHAR)), stream->Buffer);
-
-    parfileref = *pparfileref;
 
     if (parfileref->fcb == Vcb->dummy_fcb)
         return STATUS_ACCESS_DENIED;
@@ -2762,9 +2783,12 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
 
         SeUnlockSubjectContext(&IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext);
 
-        Status = file_create2(Irp, Vcb, &fpus2, parfileref, options, NULL, 0, &newpar, case_sensitive, rollback);
+        Status = file_create2(Irp, Vcb, &fpus2, parfileref, options, NULL, 0, &newpar, case_sensitive, NULL, rollback);
 
-        if (!NT_SUCCESS(Status)) {
+        // If there's a collision, another thread has just created the file, and newpar is a
+        // reference to it. That's fine, as we only want somewhere to put our stream.
+
+        if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_COLLISION) {
             ERR("file_create2 returned %08lx\n", Status);
             ExFreePool(fpus2.Buffer);
             return Status;
@@ -2779,8 +2803,15 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
         return Status;
     }
 
+    // From here on parfileref is the file rather than its directory. We have our own reference to
+    // it, which the new stream takes over if we succeed.
+
     parfileref = newpar;
-    *pparfileref = parfileref;
+
+    // the directory's own flag counts too, as it does in open_fileref
+
+    if (parfileref->parent && parfileref->parent->fcb->case_sensitive)
+        case_sensitive = true;
 
     if (parfileref->fcb->type != BTRFS_FT_REG_FILE && parfileref->fcb->type != BTRFS_FT_SYMLINK && parfileref->fcb->type != BTRFS_FT_DIR) {
         WARN("parent not file, directory, or symlink\n");
@@ -3003,17 +3034,31 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     }
 
     if (existing_dc) {
+        ExReleaseResourceLite(&parfileref->fcb->nonpaged->dir_children_lock);
+
         ExFreePool(dc->utf8.Buffer);
         ExFreePool(dc->name.Buffer);
+        ExFreePool(dc->name_uc.Buffer);
         ExFreePool(dc);
         reap_fileref(Vcb, fileref);
+
+        // fileref_lock is held, so existing_dc can't go away
+
+        Status = open_fileref_child(Vcb, parfileref, &existing_dc->name, true, true, true, pool_type, pfileref, Irp);
         free_fileref(parfileref);
 
-        increase_fileref_refcount(existing_dc->fileref);
-        *pfileref = existing_dc->fileref;
+        if (!NT_SUCCESS(Status)) {
+            ERR("open_fileref_child returned %08lx\n", Status);
+            return Status;
+        }
 
         return STATUS_OBJECT_NAME_COLLISION;
     }
+
+    // Do this while nobody else can open the stream, otherwise we'd wipe out their share access.
+
+    IoSetShareAccess(IrpSp->Parameters.Create.SecurityContext->DesiredAccess, IrpSp->Parameters.Create.ShareAccess,
+                     IrpSp->FileObject, &fcb->share_access);
 
     dc->fileref = fileref;
     fileref->dc = dc;
@@ -3039,8 +3084,6 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
 
     parfileref->fcb->subvol->root_item.ctransid = Vcb->superblock.generation;
     parfileref->fcb->subvol->root_item.ctime = now;
-
-    increase_fileref_refcount(parfileref);
 
     *pfileref = fileref;
 
@@ -3202,14 +3245,14 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
     }
 
     if (stream.Length > 0) {
-        Status = create_stream(Vcb, &fileref, &parfileref, &fpus, &stream, Irp, options, pool_type, IrpSp->Flags & SL_CASE_SENSITIVE, rollback);
-        if (!NT_SUCCESS(Status)) {
+        Status = create_stream(Vcb, &fileref, parfileref, &fpus, &stream, Irp, options, pool_type, IrpSp->Flags & SL_CASE_SENSITIVE, rollback);
+        if (Status == STATUS_OBJECT_NAME_COLLISION) {
+            *existing_fileref = fileref;
+            goto end;
+        } else if (!NT_SUCCESS(Status)) {
             ERR("create_stream returned %08lx\n", Status);
             goto end;
         }
-
-        IoSetShareAccess(IrpSp->Parameters.Create.SecurityContext->DesiredAccess, IrpSp->Parameters.Create.ShareAccess,
-                         FileObject, &fileref->fcb->share_access);
     } else {
         ACCESS_MASK granted_access;
 
@@ -3245,7 +3288,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
         }
 
         Status = file_create2(Irp, Vcb, &fpus, parfileref, options, Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.Create.EaLength,
-                              &fileref, IrpSp->Flags & SL_CASE_SENSITIVE, rollback);
+                              &fileref, IrpSp->Flags & SL_CASE_SENSITIVE, FileObject, rollback);
 
         if (Status == STATUS_OBJECT_NAME_COLLISION) {
             *existing_fileref = fileref;
@@ -3254,8 +3297,6 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
             ERR("file_create2 returned %08lx\n", Status);
             goto end;
         }
-
-        IoSetShareAccess(IrpSp->Parameters.Create.SecurityContext->DesiredAccess, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access);
 
         send_notification_fileref(fileref, options & FILE_DIRECTORY_FILE ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED, NULL);
         queue_notification_fcb(fileref->parent, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
@@ -3941,6 +3982,25 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
     return STATUS_SUCCESS;
 }
 
+// share_access is only a set of counters, so everything that touches it needs to hold the fcb's
+// resource. drv_cleanup does so already.
+
+static NTSTATUS check_share_access(fcb* fcb, ACCESS_MASK access, ULONG share, PFILE_OBJECT FileObject, bool update) {
+    NTSTATUS Status;
+
+    ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+    Status = IoCheckShareAccess(access, share, FileObject, &fcb->share_access, update);
+    ExReleaseResourceLite(fcb->Header.Resource);
+
+    return Status;
+}
+
+static void remove_share_access(fcb* fcb, PFILE_OBJECT FileObject) {
+    ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+    IoRemoveShareAccess(FileObject, &fcb->share_access);
+    ExReleaseResourceLite(fcb->Header.Resource);
+}
+
 static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
     NTSTATUS Status;
     LIST_ENTRY rollback;
@@ -3961,9 +4021,8 @@ static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
 
     ExAcquireResourceSharedLite(&Vcb->fileref_lock, true);
 
-    Status = IoCheckShareAccess(ctx->granted_access, IrpSp->Parameters.Create.ShareAccess,
-                                FileObject, &ctx->fileref->fcb->share_access,
-                                true);
+    Status = check_share_access(ctx->fileref->fcb, ctx->granted_access, IrpSp->Parameters.Create.ShareAccess,
+                                FileObject, true);
     if (!NT_SUCCESS(Status)) {
         if (Status != STATUS_SHARING_VIOLATION)
             WARN("IoCheckShareAccess failed, returning %08lx\n", Status);
@@ -3974,7 +4033,7 @@ static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
         Status = open_file3(Vcb, Irp, ctx->granted_access, ctx->fileref, &rollback);
 
         if (!NT_SUCCESS(Status)) {
-            IoRemoveShareAccess(FileObject, &ctx->fileref->fcb->share_access);
+            remove_share_access(ctx->fileref->fcb, FileObject);
 
             free_fileref(ctx->fileref);
             do_rollback(ctx->Vcb, &rollback);
@@ -4174,12 +4233,15 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         goto end;
     }
 
-    if (fileref->open_count > 0) {
+    // Don't skip this if open_count is 0: another thread might be opening the file at the same
+    // time, or it might be open through another hardlink.
+
+    {
         oplock_context* ctx;
         bool is_batch_oplock = false, is_handle_oplock = false;
 
-        Status = IoCheckShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess,
-                                    FileObject, &fileref->fcb->share_access, false);
+        Status = check_share_access(fileref->fcb, *granted_access, IrpSp->Parameters.Create.ShareAccess,
+                                    FileObject, false);
 
         if (!NT_SUCCESS(Status) && Status != STATUS_SHARING_VIOLATION) {
             WARN("IoCheckShareAccess failed, returning %08lx\n", Status);
@@ -4243,24 +4305,22 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
                 Status = STATUS_SHARING_VIOLATION;
                 goto end;
             }
-
-            Status = IoCheckShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess,
-                                        FileObject, &fileref->fcb->share_access,
-                                        false);
-            if (!NT_SUCCESS(Status)) {
-                TRACE("IoCheckShareAccess failed, returning %08lx\n", Status);
-                goto end;
-            }
         }
 
-        IoUpdateShareAccess(FileObject, &fileref->fcb->share_access);
-    } else
-        IoSetShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access);
+        // check again, as things might have changed since we last held the lock
+
+        Status = check_share_access(fileref->fcb, *granted_access, IrpSp->Parameters.Create.ShareAccess,
+                                    FileObject, true);
+        if (!NT_SUCCESS(Status)) {
+            TRACE("IoCheckShareAccess failed, returning %08lx\n", Status);
+            goto end;
+        }
+    }
 
     Status = open_file3(Vcb, Irp, *granted_access, fileref, rollback);
 
     if (!NT_SUCCESS(Status))
-        IoRemoveShareAccess(FileObject, &fileref->fcb->share_access);
+        remove_share_access(fileref->fcb, FileObject);
 
 end:
     if (!NT_SUCCESS(Status))
