@@ -7593,9 +7593,8 @@ static NTSTATUS check_for_orphans_root(device_extension* Vcb, root* r, PIRP Irp)
                 ERR("open_fcb returned %08lx\n", Status);
             else {
                 if (fcb->inode_item.nlink == 0) {
-                    if (fcb->type != BTRFS_FT_DIR && fcb->inode_item.size > 0) {
-                        Status = excise_extents(Vcb, fcb, 0, sector_align(fcb->inode_item.size, Vcb->superblock.sectorsize),
-                                                Irp, NULL);
+                    if (fcb->type != BTRFS_FT_DIR && !IsListEmpty(&fcb->extents)) {
+                        Status = excise_extents(Vcb, fcb, 0, 0xffffffffffffffff, Irp, NULL);
                         if (!NT_SUCCESS(Status)) {
                             ERR("excise_extents returned %08lx\n", Status);
                             return Status;

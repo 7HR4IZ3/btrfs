@@ -2225,10 +2225,11 @@ static NTSTATUS delete_fileref_fcb(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT
     NTSTATUS Status;
     LIST_ENTRY* le;
 
-    // excise extents
+    // Excise all extents, including any preallocated past the end of the file - otherwise their
+    // space would never be freed.
 
-    if (fileref->fcb->type != BTRFS_FT_DIR && fileref->fcb->inode_item.size > 0) {
-        Status = excise_extents(fileref->fcb->Vcb, fileref->fcb, 0, sector_align(fileref->fcb->inode_item.size, fileref->fcb->Vcb->superblock.sectorsize), Irp, rollback);
+    if (fileref->fcb->type != BTRFS_FT_DIR && !IsListEmpty(&fileref->fcb->extents)) {
+        Status = excise_extents(fileref->fcb->Vcb, fileref->fcb, 0, 0xffffffffffffffff, Irp, rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("excise_extents returned %08lx\n", Status);
             return Status;
@@ -2618,7 +2619,21 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
                 ExReleaseResourceLite(fcb->Header.PagingIoResource);
             }
 
-            CcPurgeCacheSection(FileObject->SectionObjectPointer, NULL, 0, false);
+            // Somebody might have reopened the file and written to it since we let go of our locks.
+            // Flush again while nobody can write, so that the purge doesn't throw their data away.
+
+            ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
+            ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+            CcFlushCache(FileObject->SectionObjectPointer, NULL, 0, &iosb);
+
+            if (NT_SUCCESS(iosb.Status))
+                CcPurgeCacheSection(FileObject->SectionObjectPointer, NULL, 0, false);
+            else
+                ERR("CcFlushCache returned %08lx\n", iosb.Status);
+
+            ExReleaseResourceLite(fcb->Header.Resource);
+            ExReleaseResourceLite(&fcb->Vcb->tree_lock);
 
             TRACE("flushed cache on close (FileObject = %p, fcb = %p, AllocationSize = %I64x, FileSize = %I64x, ValidDataLength = %I64x)\n",
                   FileObject, fcb, fcb->Header.AllocationSize.QuadPart, fcb->Header.FileSize.QuadPart, fcb->Header.ValidDataLength.QuadPart);

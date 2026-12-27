@@ -2384,16 +2384,18 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
     dummyfcb->inode = fileref->fcb->inode;
     dummyfcb->hash = fileref->fcb->hash;
 
-    if (fileref->fcb->inode_item.size > 0) {
-        Status = excise_extents(Vcb, dummyfcb, 0, sector_align(fileref->fcb->inode_item.size, Vcb->superblock.sectorsize),
-                                Irp, rollback);
+    if (!IsListEmpty(&dummyfcb->extents)) {
+        Status = excise_extents(Vcb, dummyfcb, 0, 0xffffffffffffffff, Irp, rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("excise_extents returned %08lx\n", Status);
             ExFreePool(utf8.Buffer);
             ExFreePool(utf16.Buffer);
             ExFreePool(utf16uc.Buffer);
             ExFreePool(adsxattr.Buffer);
-            ExFreePool(adsdata.Buffer);
+
+            if (adsdata.Buffer)
+                ExFreePool(adsdata.Buffer);
+
             ExFreePool(dc);
 
             reap_fileref(Vcb, dummyfileref);
