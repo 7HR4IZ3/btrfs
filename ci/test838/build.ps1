@@ -10,9 +10,22 @@ $kits = Get-ChildItem $inc -Directory | ForEach-Object {
 $sdk = Get-ChildItem $inc -Directory |
     Where-Object { (Test-Path "$($_.FullName)\km\ntifs.h") -and (Test-Path "$($_.FullName)\um\windows.h") } |
     Sort-Object { [version]$_.Name } | Select-Object -Last 1 -ExpandProperty Name
+$libs = "${env:ProgramFiles(x86)}\Windows Kits\10\Lib\$sdk\km\x64"
 $info = @("Visual Studio: $vs", "Windows Kit chosen: $sdk", 'Installed:') + $kits
+$info += 'ntoskrnl', 'hal', 'BufferOverflowK', 'BufferOverflowFastFailK', 'rtlver' | ForEach-Object { "$_.lib $(Test-Path "$libs\$_.lib")" }
 Write-Annotation notice 'Build tools' $info
 if (-not $sdk) { throw "no Windows Kit with kernel headers under $inc" }
+
+# Changes needed for this WDK, made to the checkout only and identically for both drivers
+$f = 'src\fileinfo.c'
+$old = Get-Content $f -Raw
+$new = $old -replace '#define FILE_RENAME_INFORMATION_EX FILE_RENAME_INFORMATION\r?\n#define FILE_LINK_INFORMATION_EX FILE_LINK_INFORMATION(?=\r?\n)', '#include "../ci/test838/wdk-compat.h"'
+if ($new -ceq $old) { throw "$f has changed: could not apply the WDK workaround" }
+[IO.File]::WriteAllText((Resolve-Path $f).Path, $new)
+if (-not (Test-Path "$libs\BufferOverflowK.lib")) {
+    $f = (Resolve-Path 'CMakeLists.txt').Path
+    [IO.File]::WriteAllText($f, [IO.File]::ReadAllText($f).Replace('target_link_libraries(btrfs BufferOverflowK)', 'target_link_libraries(btrfs bufferoverflowfastfailk)'))
+}
 
 @"
 @echo off

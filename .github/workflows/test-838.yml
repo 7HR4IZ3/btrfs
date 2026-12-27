@@ -116,7 +116,9 @@ jobs:
           row patched >> summary.md || patched=1
           {
             echo
-            if [ $original -eq 0 ]; then
+            if grep -q 'no result' summary.md; then
+              echo 'At least one driver was not fully tested, so there is no verdict.'
+            elif [ $original -eq 0 ]; then
               echo 'The original driver came out clean, so this run did **not** reproduce #838. A clean patched result proves nothing yet.'
             elif [ $patched -eq 0 ]; then
               echo 'The original driver failed and the patched one is clean.'
