@@ -1,0 +1,137 @@
+# Runs the original and the patched driver through the same workload on throwaway
+# machines, then has Linux check both disks.
+name: test-838
+on:
+  push:
+    branches: [test-838]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASELINE: 2eee38d   # upstream commit the patches are based on
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -qy qemu-utils btrfs-progs parted
+      - run: sudo bash ci/test838/make-image.sh "$PWD/fs.vhdx" && sudo chown "$USER" fs.vhdx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: fs.vhdx
+          retention-days: 3
+
+  windows:
+    needs: image
+    runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [original, patched]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+      - name: Go back to the original source
+        if: matrix.variant == 'original'
+        run: |
+          git checkout $env:BASELINE -- src
+          if ($LASTEXITCODE -ne 0) { throw 'could not check out the original source' }
+      - name: Show what is being tested
+        run: git diff --stat $env:BASELINE -- src
+      - run: ./ci/test838/build.ps1
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: disk
+      - run: ./ci/test838/run.ps1 -Image disk/fs.vhdx -OutDir disk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.variant }}
+          path: disk
+          retention-days: 3
+
+      # Separate from the disk that Linux checks, as the suite makes odd things on purpose
+      - name: Project's own test suite
+        if: success()
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          if (-not (Test-Path build/test.exe)) { Write-Host 'test.exe was not built'; exit 0 }
+          Copy-Item disk/fs.vhdx suite.vhdx
+          $img = (Resolve-Path suite.vhdx).Path
+          Mount-DiskImage $img | Out-Null
+          $vol = $null
+          foreach ($i in 1..60) {
+            $vol = Get-CimInstance Win32_Volume | Where-Object FileSystem -eq 'Btrfs' | Select-Object -First 1
+            if ($vol) { break }
+            Start-Sleep 1
+          }
+          if (-not $vol) { throw 'the btrfs volume never appeared' }
+          $drive = $vol.DriveLetter
+          if (-not $drive) { mountvol.exe S: $vol.DeviceID; $drive = 'S:' }
+          ./build/test.exe "$drive\" | Tee-Object suite.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: suite-${{ matrix.variant }}
+          path: suite.txt
+          if-no-files-found: ignore
+          retention-days: 3
+
+  check:
+    needs: windows
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -qy qemu-utils btrfs-progs
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: results
+      - name: Check both disks
+        run: |
+          row() { sudo bash ci/test838/check-image.sh "$1" "results/result-$1" logs; }
+          original=0; patched=0
+          {
+            echo '| driver | btrfs check | block group used / free space | duplicate names | data | Linux writing |'
+            echo '|---|---|---|---|---|---|'
+          } > summary.md
+          row original >> summary.md || original=1
+          row patched >> summary.md || patched=1
+          {
+            echo
+            if [ $original -eq 0 ]; then
+              echo 'The original driver came out clean, so this run did **not** reproduce #838. A clean patched result proves nothing yet.'
+            elif [ $patched -eq 0 ]; then
+              echo 'The original driver failed and the patched one is clean.'
+            else
+              echo 'The patched driver still has problems.'
+            fi
+            for v in original patched; do
+              echo; echo "### $v"; echo '```'; cat "results/result-$v/windows.txt" 2>/dev/null || echo 'no log'; echo '```'
+            done
+          } >> summary.md
+          cat summary.md | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $patched
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: check-logs
+          path: |
+            logs
+            summary.md
+          retention-days: 14
