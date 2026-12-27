@@ -82,6 +82,8 @@ jobs:
           $drive = $vol.DriveLetter
           if (-not $drive) { mountvol.exe S: $vol.DeviceID; $drive = 'S:' }
           ./build/test.exe "$drive\" | Tee-Object suite.txt
+          . ./ci/test838/annotate.ps1
+          Write-Annotation notice 'Test suite, last lines' (Get-Content suite.txt | Select-Object -Last 40)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -126,6 +128,12 @@ jobs:
             done
           } >> summary.md
           cat summary.md | tee -a "$GITHUB_STEP_SUMMARY"
+          bash ci/test838/annotate.sh notice Summary summary.md
+          for v in original patched; do
+            for l in check check-lowmem duplicates dmesg; do
+              bash ci/test838/annotate.sh notice "$v $l" "logs/$v-$l.txt"
+            done
+          done
           exit $patched
       - uses: actions/upload-artifact@v4
         if: always()

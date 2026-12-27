@@ -3,6 +3,12 @@
 param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$OutDir)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This script only runs on GitHub Actions.' }
+. "$PSScriptRoot\annotate.ps1"
+trap {
+    $done = if (Test-Path "$OutDir\windows.txt") { Get-Content "$OutDir\windows.txt" } else { 'no workload output yet' }
+    Write-Annotation error 'Windows run failed' (@("$_", $_.InvocationInfo.PositionMessage, '---') + $done)
+    break
+}
 
 New-Item $OutDir -ItemType Directory -Force | Out-Null
 $svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\btrfs'
@@ -94,3 +100,4 @@ fsutil.exe volume dismount $drive
 if ($LASTEXITCODE -ne 0) { throw 'dismount failed' }
 Dismount-DiskImage $Image | Out-Null
 'detached cleanly' | Tee-Object $log -Append | Out-Host
+Write-Annotation notice 'Windows run' (Get-Content $log)
