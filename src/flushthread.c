@@ -1268,12 +1268,19 @@ static NTSTATUS update_tree_extents(device_extension* Vcb, tree* t, PIRP Irp) {
                                     if (ce) {
                                         LIST_ENTRY* le2;
 
+                                        // The counts come from the EXTENT_ITEM, so include the shared ref
+                                        // we've just dropped even if it isn't in refs or old_refs. If they
+                                        // aren't reduced here count never reaches 0, and the extent gets
+                                        // freed without being subtracted from the chunk's used value.
+
+                                        ce->count--;
+                                        ce->old_count--;
+
                                         le2 = ce->refs.Flink;
                                         while (le2 != &ce->refs) {
                                             changed_extent_ref* cer = CONTAINING_RECORD(le2, changed_extent_ref, list_entry);
 
                                             if (cer->type == BTRFS_SHARED_DATA_REF_KEY && cer->offset == t->header.bytenr) {
-                                                ce->count--;
                                                 cer->sdr.count--;
                                                 break;
                                             }
@@ -1286,8 +1293,6 @@ static NTSTATUS update_tree_extents(device_extension* Vcb, tree* t, PIRP Irp) {
                                             changed_extent_ref* cer = CONTAINING_RECORD(le2, changed_extent_ref, list_entry);
 
                                             if (cer->type == BTRFS_SHARED_DATA_REF_KEY && cer->offset == t->header.bytenr) {
-                                                ce->old_count--;
-
                                                 if (cer->sdr.count > 1)
                                                     cer->sdr.count--;
                                                 else {
