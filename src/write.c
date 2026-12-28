@@ -4456,11 +4456,6 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         return STATUS_INVALID_DEVICE_REQUEST;
     }
 
-    if (offset.LowPart == FILE_WRITE_TO_END_OF_FILE && offset.HighPart == -1)
-        offset = fcb->Header.FileSize;
-
-    off64 = offset.QuadPart;
-
     TRACE("fcb->Header.Flags = %x\n", fcb->Header.Flags);
 
     if (!no_cache && !CcCanIWrite(FileObject, *length, wait, deferred_write))
@@ -4468,24 +4463,6 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
 
     if (!wait && no_cache)
         return STATUS_PENDING;
-
-    if (no_cache && !paging_io && FileObject->SectionObjectPointer->DataSectionObject) {
-        IO_STATUS_BLOCK iosb;
-
-        ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, true);
-
-        CcFlushCache(FileObject->SectionObjectPointer, &offset, *length, &iosb);
-
-        if (!NT_SUCCESS(iosb.Status)) {
-            ExReleaseResourceLite(fcb->Header.PagingIoResource);
-            ERR("CcFlushCache returned %08lx\n", iosb.Status);
-            return iosb.Status;
-        }
-
-        paging_lock = true;
-
-        CcPurgeCacheSection(FileObject->SectionObjectPointer, &offset, *length, false);
-    }
 
     if (paging_io) {
         if (!ExAcquireResourceSharedLite(fcb->Header.PagingIoResource, wait)) {
@@ -4517,6 +4494,21 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             goto end;
         } else
             acquired_fcb_lock = true;
+    }
+
+    // Only look at the file size once we've locked the file, otherwise two threads appending to it
+    // could both choose the same offset.
+    if (offset.LowPart == FILE_WRITE_TO_END_OF_FILE && offset.HighPart == -1)
+        offset = fcb->Header.FileSize;
+
+    off64 = offset.QuadPart;
+
+    // This also needs the file to be locked. Don't hold PagingIoResource while waiting for the lock,
+    // as whoever has it might be waiting for PagingIoResource in order to flush the cache.
+    if (no_cache && !paging_io && FileObject->SectionObjectPointer->DataSectionObject) {
+        Status = flush_and_purge_cache(FileObject->SectionObjectPointer, &offset, *length);
+        if (!NT_SUCCESS(Status))
+            goto end;
     }
 
     newlength = fcb->ads ? fcb->adsdata.Length : fcb->inode_item.size;

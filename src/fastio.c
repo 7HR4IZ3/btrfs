@@ -364,7 +364,7 @@ static NTSTATUS __stdcall fast_io_release_for_ccflush(PFILE_OBJECT FileObject, P
 _Function_class_(FAST_IO_WRITE)
 static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, BOOLEAN Wait, ULONG LockKey, PVOID Buffer, PIO_STATUS_BLOCK IoStatus, PDEVICE_OBJECT DeviceObject) {
     fcb* fcb = FileObject->FsContext;
-    bool ret;
+    bool ret, extending;
 
     FsRtlEnterFileSystem();
 
@@ -373,10 +373,32 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
         return false;
     }
 
+    // If this makes the file longer, keep it locked until we've updated the inode. Otherwise we might
+    // overwrite a newer size, or the lazy writer might ignore our data for being past the end.
+
+    extending = (FileOffset->LowPart == FILE_WRITE_TO_END_OF_FILE && FileOffset->HighPart == -1) ||
+                FileOffset->QuadPart + Length > fcb->Header.FileSize.QuadPart;
+
+    if (extending && !ExAcquireResourceExclusiveLite(fcb->Header.Resource, Wait)) {
+        ExReleaseResourceLite(&fcb->Vcb->tree_lock);
+        FsRtlExitFileSystem();
+        return false;
+    }
+
     ret = FsRtlCopyWrite(FileObject, FileOffset, Length, Wait, LockKey, Buffer, IoStatus, DeviceObject);
 
-    if (ret)
+    if (ret && fcb->inode_item.size != (uint64_t)fcb->Header.FileSize.QuadPart) {
+        if (!extending) // the file was truncated before FsRtlCopyWrite locked it
+            ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
         fcb->inode_item.size = fcb->Header.FileSize.QuadPart;
+
+        if (!extending)
+            ExReleaseResourceLite(fcb->Header.Resource);
+    }
+
+    if (extending)
+        ExReleaseResourceLite(fcb->Header.Resource);
 
     ExReleaseResourceLite(&fcb->Vcb->tree_lock);
 

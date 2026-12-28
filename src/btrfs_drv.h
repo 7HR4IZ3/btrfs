@@ -1293,6 +1293,7 @@ extern KSPIN_LOCK fve_data_lock;
 
 // in cache.c
 void init_cache();
+NTSTATUS flush_and_purge_cache(_In_ PSECTION_OBJECT_POINTERS sop, _In_opt_ PLARGE_INTEGER offset, _In_ ULONG length);
 extern CACHE_MANAGER_CALLBACKS cache_callbacks;
 
 // in write.c

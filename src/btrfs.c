@@ -2493,7 +2493,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
         file_ref* fileref;
         bool locked = true;
         bool uninitialize_cache_map = false;
-        bool flush_and_purge_cache = false;
+        bool purge_cache = false;
         bool is_subvol;
 
         ccb = FileObject->FsContext2;
@@ -2594,7 +2594,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
 
                         clear_rollback(&rollback);
                     } else if (FileObject->Flags & FO_CACHE_SUPPORTED && FileObject->SectionObjectPointer->DataSectionObject)
-                        flush_and_purge_cache = true;
+                        purge_cache = true;
                 }
 
                 if (fcb->Vcb && fcb != fcb->Vcb->volume_fcb)
@@ -2607,40 +2607,25 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
 
         ExReleaseResourceLite(&fcb->Vcb->tree_lock);
 
-        if (flush_and_purge_cache) {
-            IO_STATUS_BLOCK iosb;
+        if (purge_cache) {
+            // Write out big files before taking the locks, so as not to hold everybody else up
 
-            CcFlushCache(FileObject->SectionObjectPointer, NULL, 0, &iosb);
+            if (fcb->Header.FileSize.QuadPart > 0x100000) {
+                IO_STATUS_BLOCK iosb;
 
-            if (!NT_SUCCESS(iosb.Status))
-                ERR("CcFlushCache returned %08lx\n", iosb.Status);
+                CcFlushCache(FileObject->SectionObjectPointer, NULL, 0, &iosb);
 
-            // Somebody might have reopened the file and written to it since we let go of our locks.
-            // Flush again while nobody can write, so that the purge doesn't throw their data away.
+                if (!NT_SUCCESS(iosb.Status))
+                    ERR("CcFlushCache returned %08lx\n", iosb.Status);
+            }
 
             ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
             ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-            if (fileref->open_count > 0) {
-                // The file is open again, so leave the cache alone. This gets done when that handle closes.
-            } else if (fCcCoherencyFlushAndPurgeCache) {
-                // CcFlushCache followed by CcPurgeCacheSection isn't enough, even with the file locked.
-                // Another thread's CcFlushCache might have already claimed the dirty pages, but be
-                // waiting for our lock before writing them. Ours would then skip them, and the purge
-                // would discard them.
+            // If somebody has reopened the file, this gets done when they close it
 
-                fCcCoherencyFlushAndPurgeCache(FileObject->SectionObjectPointer, NULL, 0, &iosb, 0);
-
-                if (!NT_SUCCESS(iosb.Status))
-                    ERR("CcCoherencyFlushAndPurgeCache returned %08lx\n", iosb.Status);
-            } else {
-                CcFlushCache(FileObject->SectionObjectPointer, NULL, 0, &iosb);
-
-                if (NT_SUCCESS(iosb.Status))
-                    CcPurgeCacheSection(FileObject->SectionObjectPointer, NULL, 0, false);
-                else
-                    ERR("CcFlushCache returned %08lx\n", iosb.Status);
-            }
+            if (fileref->open_count == 0)
+                flush_and_purge_cache(FileObject->SectionObjectPointer, NULL, 0);
 
             ExReleaseResourceLite(fcb->Header.Resource);
             ExReleaseResourceLite(&fcb->Vcb->tree_lock);
