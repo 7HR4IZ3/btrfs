@@ -2621,7 +2621,9 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
             ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
             ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-            if (fCcCoherencyFlushAndPurgeCache) {
+            if (fileref->open_count > 0) {
+                // The file is open again, so leave the cache alone. This gets done when that handle closes.
+            } else if (fCcCoherencyFlushAndPurgeCache) {
                 // CcFlushCache followed by CcPurgeCacheSection isn't enough, even with the file locked.
                 // Another thread's CcFlushCache might have already claimed the dirty pages, but be
                 // waiting for our lock before writing them. Ours would then skip them, and the purge
