@@ -816,7 +816,9 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
             fcb->type = BTRFS_FT_REG_FILE;
     }
 
-    no_data = fcb->inode_item.size == 0 || (fcb->type != BTRFS_FT_REG_FILE && fcb->type != BTRFS_FT_SYMLINK);
+    // Don't skip the extents of empty files: they can still have some preallocated past the end, which
+    // would be leaked if we deleted or wrote to the file without knowing about them.
+    no_data = fcb->type != BTRFS_FT_REG_FILE && fcb->type != BTRFS_FT_SYMLINK;
 
     while (find_next_item(Vcb, &tp, &next_tp, false, Irp)) {
         tp = next_tp;

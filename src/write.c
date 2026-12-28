@@ -3415,8 +3415,9 @@ NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
         return STATUS_SUCCESS;
     }
 
+    // This includes anything preallocated past the old end of the file, as on NTFS
     Status = excise_extents(fcb->Vcb, fcb, sector_align(end, fcb->Vcb->superblock.sectorsize),
-                            sector_align(fcb->inode_item.size, fcb->Vcb->superblock.sectorsize), Irp, rollback);
+                            0xffffffffffffffff, Irp, rollback);
     if (!NT_SUCCESS(Status)) {
         ERR("excise_extents returned %08lx\n", Status);
         return Status;
