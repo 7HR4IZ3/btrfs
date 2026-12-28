@@ -1804,6 +1804,9 @@ typedef VOID (__stdcall *tPsUpdateDiskCounters)(PEPROCESS Process, ULONG64 Bytes
 typedef BOOLEAN (__stdcall *tCcCopyWriteEx)(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, BOOLEAN Wait,
                                             PVOID Buffer, PETHREAD IoIssuerThread);
 
+typedef VOID (__stdcall *tCcCoherencyFlushAndPurgeCache)(PSECTION_OBJECT_POINTERS SectionObjectPointer, PLARGE_INTEGER FileOffset,
+                                                         ULONG Length, PIO_STATUS_BLOCK IoStatus, ULONG Flags);
+
 typedef BOOLEAN (__stdcall *tCcCopyReadEx)(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, BOOLEAN Wait,
                                            PVOID Buffer, PIO_STATUS_BLOCK IoStatus, PETHREAD IoIssuerThread);
 

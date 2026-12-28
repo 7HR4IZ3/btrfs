@@ -91,6 +91,7 @@ UNICODE_STRING log_device, log_file, registry_path;
 tPsUpdateDiskCounters fPsUpdateDiskCounters;
 tCcCopyReadEx fCcCopyReadEx;
 tCcCopyWriteEx fCcCopyWriteEx;
+tCcCoherencyFlushAndPurgeCache fCcCoherencyFlushAndPurgeCache;
 tCcSetAdditionalCacheAttributesEx fCcSetAdditionalCacheAttributesEx;
 tFsRtlUpdateDiskCounters fFsRtlUpdateDiskCounters;
 tIoUnregisterPlugPlayNotificationEx fIoUnregisterPlugPlayNotificationEx;
@@ -2614,23 +2615,30 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
             if (!NT_SUCCESS(iosb.Status))
                 ERR("CcFlushCache returned %08lx\n", iosb.Status);
 
-            if (!ExIsResourceAcquiredSharedLite(fcb->Header.PagingIoResource)) {
-                ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, true);
-                ExReleaseResourceLite(fcb->Header.PagingIoResource);
-            }
-
             // Somebody might have reopened the file and written to it since we let go of our locks.
             // Flush again while nobody can write, so that the purge doesn't throw their data away.
 
             ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
             ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-            CcFlushCache(FileObject->SectionObjectPointer, NULL, 0, &iosb);
+            if (fCcCoherencyFlushAndPurgeCache) {
+                // CcFlushCache followed by CcPurgeCacheSection isn't enough, even with the file locked.
+                // Another thread's CcFlushCache might have already claimed the dirty pages, but be
+                // waiting for our lock before writing them. Ours would then skip them, and the purge
+                // would discard them.
 
-            if (NT_SUCCESS(iosb.Status))
-                CcPurgeCacheSection(FileObject->SectionObjectPointer, NULL, 0, false);
-            else
-                ERR("CcFlushCache returned %08lx\n", iosb.Status);
+                fCcCoherencyFlushAndPurgeCache(FileObject->SectionObjectPointer, NULL, 0, &iosb, 0);
+
+                if (!NT_SUCCESS(iosb.Status))
+                    ERR("CcCoherencyFlushAndPurgeCache returned %08lx\n", iosb.Status);
+            } else {
+                CcFlushCache(FileObject->SectionObjectPointer, NULL, 0, &iosb);
+
+                if (NT_SUCCESS(iosb.Status))
+                    CcPurgeCacheSection(FileObject->SectionObjectPointer, NULL, 0, false);
+                else
+                    ERR("CcFlushCache returned %08lx\n", iosb.Status);
+            }
 
             ExReleaseResourceLite(fcb->Header.Resource);
             ExReleaseResourceLite(&fcb->Vcb->tree_lock);
@@ -6440,11 +6448,15 @@ NTSTATUS __stdcall DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_S
 
         RtlInitUnicodeString(&name, L"FsRtlOplockBreakH");
         fFsRtlOplockBreakH = (tFsRtlOplockBreakH)MmGetSystemRoutineAddress(&name);
+
+        RtlInitUnicodeString(&name, L"CcCoherencyFlushAndPurgeCache");
+        fCcCoherencyFlushAndPurgeCache = (tCcCoherencyFlushAndPurgeCache)MmGetSystemRoutineAddress(&name);
     } else {
         fIoUnregisterPlugPlayNotificationEx = NULL;
         fFsRtlAreThereCurrentOrInProgressFileLocks = NULL;
         fFsRtlCurrentOplockH = NULL;
         fFsRtlOplockBreakH = NULL;
+        fCcCoherencyFlushAndPurgeCache = NULL;
     }
 
     if (ver.dwMajorVersion >= 6) { // Windows Vista or above
