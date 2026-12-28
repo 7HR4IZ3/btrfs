@@ -1,6 +1,6 @@
 # Loads the freshly built driver on a throwaway CI machine and hammers a test image with it.
 # NEVER run this on a real PC: it replaces the installed driver and trusts a throwaway certificate.
-param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$OutDir, [string]$Variant = 'patched')
+param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$OutDir, [string]$Variant = 'patched', [switch]$HangProbe)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This script only runs on GitHub Actions.' }
 . "$PSScriptRoot\annotate.ps1"
@@ -81,6 +81,17 @@ if (-not $vol.DriveLetter) {
 } else { $drive = $vol.DriveLetter }
 Write-Host "btrfs volume at $drive"
 
+# --- only see whether mixing cached and uncached writes locks the driver up. If it does, nothing can stop
+# the process, so leave it behind.
+if ($HangProbe) {
+    $out = "$OutDir\probe.txt"
+    $code = "Add-Type -Path '$PSScriptRoot\Stress.cs'; [Stress]::RaceUncached('$drive\probe', 8, 4000) | Set-Content '$out'; [Stress]::ErrorReport() | Add-Content '$out'"
+    $p = Start-Process pwsh -ArgumentList '-NoProfile', '-EncodedCommand', ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))) -PassThru
+    $r = if ($p.WaitForExit(180000)) { @("finished, exit code $($p.ExitCode)") + @(Get-Content $out -ErrorAction Ignore) } else { 'STUCK: still running after 3 minutes' }
+    Write-Annotation notice "Cached and uncached writes ($Variant)" $r
+    exit 0
+}
+
 # --- workload
 Add-Type -Path "$PSScriptRoot\Stress.cs"
 $log = "$OutDir\windows.txt"
@@ -102,6 +113,7 @@ Step 'race: replace same name'   { [Stress]::RaceReplace("$w\Replace", 8, 500) }
 Step 'time: open, write, close'  { [Stress]::OpenWriteClose("$w\Timing", 3000) }
 Step 'race: write, last close'   { [Stress]::RaceWrite("$w\RaceWrite", 4, 8, 5000, $false) }
 Step 'race: write, kept open'    { [Stress]::RaceWrite("$w\RaceWrite2", 4, 8, 5000, $true) }
+Step 'race: append'              { [Stress]::RaceAppend("$w\RaceAppend", 8, 5000) }
 Step 'race: preallocate'         { [Stress]::RacePrealloc("$w\RacePrealloc", 8, 500) }
 Step 'preallocate and delete'    { [Stress]::PreallocDelete("$w\Prealloc", 450) }
 Step 'preallocated by Linux'     { [Stress]::LinuxPrealloc("$drive\prealloc") }
@@ -109,8 +121,12 @@ Step 'shared: empty snapshot'    { [Stress]::Shared("$drive\snap", 1) }
 Step 'shared: empty original'    { [Stress]::Shared("$drive\work", 1) }
 Step 'big files, one kept'       { [Stress]::Big("$w\Big2", 8, 150, $true) }
 Step 'churn 2'                   { [Stress]::Churn("$w\Churn2", 4, 1500, 100) }
-# The original driver returns from this race with a lock still held, so it would only hang
-if ($Variant -ne 'original') { Step 'race: create stream' { [Stress]::RaceStream("$w\RaceStream", 8, 1000) } }
+# The original driver returns from the first race with a lock still held, so it would only hang. The second
+# can make it hang too, which the workflow's hang-probe job checks.
+if ($Variant -ne 'original') {
+    Step 'race: create stream'   { [Stress]::RaceStream("$w\RaceStream", 8, 1000) }
+    Step 'race: cached, uncached' { [Stress]::RaceUncached("$w\RaceUncached", 8, 4000) }
+}
 
 [Stress]::ErrorReport() | Tee-Object $log -Append | Out-Host
 $n = [Stress]::Manifest($w, "$OutDir\manifest.sha256")

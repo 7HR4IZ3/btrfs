@@ -31,8 +31,16 @@ public static class Stress {
                                    ref long allocationSize, uint attributes, uint share, uint disposition, uint options,
                                    IntPtr ea, uint eaLength);
 
+    [DllImport("ntdll.dll")]
+    static extern int NtWriteFile(SafeFileHandle handle, IntPtr evt, IntPtr apc, IntPtr apcContext, out IoStatusBlock iosb,
+                                  IntPtr buffer, uint length, ref long offset, IntPtr key);
+
     // Open-or-create for writing, sharing everything. Unlike FileStream this can preallocate, and allows streams.
     static FileStream NtOpenIf(string path, long allocationSize) {
+        return new FileStream(NtOpen(path, allocationSize, 0x40000000, 0), FileAccess.Write); // GENERIC_WRITE
+    }
+
+    static SafeFileHandle NtOpen(string path, long allocationSize, uint access, uint options) {
         string nt = "\\??\\" + path;
         IntPtr buf = Marshal.StringToHGlobalUni(nt), name = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
         try {
@@ -44,10 +52,11 @@ public static class Stress {
             oa.Length = Marshal.SizeOf(typeof(ObjectAttributes)); oa.ObjectName = name; oa.Attributes = 0x40; // case-insensitive
 
             SafeFileHandle h; IoStatusBlock iosb;
-            // GENERIC_WRITE | SYNCHRONIZE, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
-            int status = NtCreateFile(out h, 0x40100000, ref oa, out iosb, ref allocationSize, 0x80, 7, 3, 0x60, IntPtr.Zero, 0);
+            // SYNCHRONIZE, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+            int status = NtCreateFile(out h, access | 0x100000, ref oa, out iosb, ref allocationSize, 0x80, 7, 3, options | 0x60,
+                                      IntPtr.Zero, 0);
             if (status < 0) throw new IOException("NtCreateFile", status);
-            return new FileStream(h, FileAccess.Write);
+            return h;
         } finally { Marshal.FreeHGlobal(name); Marshal.FreeHGlobal(buf); }
     }
 
@@ -336,6 +345,85 @@ public static class Stress {
         }
 
         return "writes=" + (threads * rounds) + " failed_opens=" + failed + " lost_writes=" + lost + " lost_pages=" + lostPages.Count;
+    }
+
+    static void NtWrite(SafeFileHandle h, IntPtr buffer, int length, long offset) {
+        IoStatusBlock iosb;
+        int status = NtWriteFile(h, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out iosb, buffer, (uint)length, ref offset, IntPtr.Zero);
+        if (status < 0) throw new IOException("NtWriteFile", status);
+    }
+
+    // Threads append records to the same file, like programs sharing a log. None may overwrite another.
+    public static string RaceAppend(string dir, int threads, int rounds) {
+        const int size = 40;
+        Directory.CreateDirectory(dir);
+        string p = Path.Combine(dir, "Append.Log");
+        File.WriteAllBytes(p, new byte[0]);
+        int failed = 0;
+
+        RunThreads(threads, delegate(int id) {
+            IntPtr b = Marshal.AllocHGlobal(size);
+            using (var h = NtOpen(p, 0, 4, 0)) { // FILE_APPEND_DATA
+                for (int i = 0; i < rounds; i++) {
+                    Marshal.Copy(Encoding.ASCII.GetBytes((id + ":" + i).PadRight(size - 1) + "\n"), 0, b, size);
+                    try { NtWrite(h, b, size, -1); } catch (Exception e) { Interlocked.Increment(ref failed); Note("append", e); }
+                }
+            }
+            Marshal.FreeHGlobal(b);
+        });
+
+        var all = File.ReadAllBytes(p);
+        var seen = new HashSet<string>();
+        for (int i = 0; i + size <= all.Length; i += size) seen.Add(Encoding.ASCII.GetString(all, i, size));
+        seen.RemoveWhere(delegate(string s) { return s.IndexOf(':') < 0; });
+        return "writes=" + (threads * rounds) + " failed=" + failed + " lost_writes=" + (threads * rounds - failed - seen.Count)
+               + " length_wrong_by=" + (all.Length - (long)size * (threads * rounds - failed));
+    }
+
+    // Half the threads bypass the cache and half use it, each writing its own 512 bytes of every page,
+    // while another thread keeps reading.
+    public static string RaceUncached(string dir, int threads, int pages) {
+        const int sector = 512, page = 4096;
+        Directory.CreateDirectory(dir);
+        string p = Path.Combine(dir, "Uncached.Bin");
+        File.WriteAllBytes(p, new byte[pages * page]);
+        int failed = 0;
+        bool done = false;
+
+        var reader = new Thread(delegate() {
+            var b = new byte[page * 16];
+            var r = new Random(1);
+            try {
+                using (var f = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, page * 16))
+                    while (!Volatile.Read(ref done)) { f.Position = (long)r.Next(pages) * page; f.Read(b, 0, b.Length); }
+            } catch (Exception e) { Note("uncached reader", e); }
+        });
+        reader.IsBackground = true;
+        reader.Start();
+
+        RunThreads(threads, delegate(int id) {
+            IntPtr raw = Marshal.AllocHGlobal(page * 2), b = new IntPtr((raw.ToInt64() + page - 1) & ~(long)(page - 1));
+            for (int i = 0; i < sector; i++) Marshal.WriteByte(b, i, (byte)(id + 1));
+            using (var h = NtOpen(p, 0, 2, id % 2 == 0 ? 8u : 0u)) { // FILE_WRITE_DATA, FILE_NO_INTERMEDIATE_BUFFERING
+                for (int i = 0; i < pages; i++) {
+                    try { NtWrite(h, b, sector, (long)i * page + id * sector); }
+                    catch (Exception e) { Interlocked.Increment(ref failed); Note("uncached", e); }
+                }
+            }
+            Marshal.FreeHGlobal(raw);
+        });
+
+        Volatile.Write(ref done, true);
+        if (!reader.Join(60000)) throw new TimeoutException("the reader is stuck in the driver");
+
+        var all = File.ReadAllBytes(p);
+        int lostCached = 0, lostUncached = 0;
+        for (int i = 0; i < pages; i++)
+            for (int id = 0; id < threads; id++)
+                if (all[i * page + id * sector] != id + 1 || all[i * page + id * sector + sector - 1] != id + 1) {
+                    if (id % 2 == 0) lostUncached++; else lostCached++;
+                }
+        return "writes=" + (threads * pages) + " failed=" + failed + " lost_cached=" + lostCached + " lost_uncached=" + lostUncached;
     }
 
     // Files given more space than they use. Each is written, emptied or never touched, and then
