@@ -99,10 +99,12 @@ Step 'big files, all deleted'    { [Stress]::Big("$w\Big1", 8, 150, $false) }
 Step 'race: create same name'    { [Stress]::RaceCreate("$w\Race", 8, 2000) }
 Step 'race: open or create'      { [Stress]::RaceOpen("$w\RaceOpen", 8, 2000) }
 Step 'race: replace same name'   { [Stress]::RaceReplace("$w\Replace", 8, 500) }
+Step 'time: open, write, close'  { [Stress]::OpenWriteClose("$w\Timing", 3000) }
 Step 'race: write, last close'   { [Stress]::RaceWrite("$w\RaceWrite", 4, 8, 5000, $false) }
 Step 'race: write, kept open'    { [Stress]::RaceWrite("$w\RaceWrite2", 4, 8, 5000, $true) }
 Step 'race: preallocate'         { [Stress]::RacePrealloc("$w\RacePrealloc", 8, 500) }
-Step 'preallocate and delete'    { [Stress]::PreallocDelete("$w\Prealloc", 300) }
+Step 'preallocate and delete'    { [Stress]::PreallocDelete("$w\Prealloc", 450) }
+Step 'preallocated by Linux'     { [Stress]::LinuxPrealloc("$drive\prealloc") }
 Step 'shared: empty snapshot'    { [Stress]::Shared("$drive\snap", 1) }
 Step 'shared: empty original'    { [Stress]::Shared("$drive\work", 1) }
 Step 'big files, one kept'       { [Stress]::Big("$w\Big2", 8, 150, $true) }

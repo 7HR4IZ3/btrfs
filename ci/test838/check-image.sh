@@ -10,6 +10,7 @@ logs=$(realpath "$logs")
 steps="$logs/$name-steps.txt"
 : > "$steps"
 exec 3>&1
+bad=0 check="?" used="?" fst="?" dups="?" data="?" write="?"
 
 fail() { echo "| $name | **no result** | $1 | | | |" >&3; exit 1; }
 
@@ -26,7 +27,8 @@ stuck() {
         dmesg | tail -n 60
     } > "$logs/$name-stuck.txt" 2>&1
     kill -9 "$2" 2>/dev/null
-    echo "| $name | **stuck** | $3 | | | |" >&3
+    echo "| $name | $check | $used wrong / $fst lines | $dups | $data | **stuck**: $3 |" >&3
+    [ $bad -eq 0 ] || exit 1   # what was checked before this is already enough to fail it
     exit 2
 }
 
@@ -52,7 +54,6 @@ limit 300 qemu-img convert -O raw "$in/fs.vhdx" "$tmp/disk.raw" > /dev/null 2>&1
 loop=$(losetup -fP --show "$tmp/disk.raw") || fail "losetup"
 udevadm settle
 dev=${loop}p1
-bad=0
 
 # 1. btrfs check. Only lowmem mode compares each block group's used value, so run both.
 limit 600 btrfs check --check-data-csum "$dev" > "$logs/$name-check.txt" 2>&1; rc1=$?
@@ -62,11 +63,15 @@ fst=$(cat "$logs/$name-check.txt" "$logs/$name-check-lowmem.txt" | grep -v "\] c
 check="ok"
 if [ $rc1 -ne 0 ] || [ $rc2 -ne 0 ]; then check="**errors** (exit $rc1/$rc2)"; bad=1; fi
 [ "$used" -gt 0 ] && bad=1
+# Space still marked as used by files that are gone, grouped by its size and where in the file it was
+sed -nE 's/.*extent\[[0-9]+, ([0-9]+)\] referencer count mismatch \(root:? ([0-9]+),? owner:? [0-9]+,? offset:? ([0-9]+)\).*/size \1, root \2, offset \3/p' \
+    "$logs/$name-check-lowmem.txt" | sort | uniq -c | sort -rn > "$logs/$name-leaks.txt"
+leaks=$(awk '{ n += $1 } END { print n + 0 }' "$logs/$name-leaks.txt")
+[ "$leaks" -gt 0 ] && check="$check, $leaks leaked"
 
 # 2. mount it read-only: duplicate names, and does Linux read what Windows wrote?
 mkdir "$tmp/mnt"
 errors="$logs/$name-errors.txt"
-dups="?" data="?"
 if [ "$name" = untouched ]; then
     dups=n/a data=n/a
 elif limit 120 mount -o ro "$dev" "$tmp/mnt" >> "$errors" 2>&1; then
@@ -89,7 +94,7 @@ fi
 linux_write() {
     limit 300 dd if=/dev/urandom of="$tmp/mnt/linux.bin" bs=1M count=600 status=none &&
     limit 300 rm "$tmp/mnt/linux.bin" &&
-    limit 300 rm -rf "$tmp"/mnt/{windows,work/*} &&
+    limit 300 rm -rf "$tmp"/mnt/{windows,prealloc,work/*} &&
     limit 300 sync -f "$tmp/mnt" &&
     limit 600 btrfs balance start -dusage=50 "$tmp/mnt"
 }

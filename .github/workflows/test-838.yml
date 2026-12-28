@@ -116,7 +116,7 @@ jobs:
       - name: Post the logs
         if: always()
         run: |
-          for l in row steps stuck check check-lowmem duplicates data dmesg errors; do
+          for l in row leaks steps stuck check check-lowmem duplicates data dmesg errors; do
             bash ci/test838/annotate.sh notice "$VARIANT $l" "logs/$VARIANT-$l.txt"
           done
       - name: Post the control's logs

@@ -338,25 +338,73 @@ public static class Stress {
         return "writes=" + (threads * rounds) + " failed_opens=" + failed + " lost_writes=" + lost + " lost_pages=" + lostPages.Count;
     }
 
-    // Files given more space than they use, some of them emptied again, then all deleted.
+    // Files given more space than they use. Each is written, emptied or never touched, and then
+    // deleted at once, deleted once it's on the disk, or written to again and kept.
     public static string PreallocDelete(string dir, int files) {
         Directory.CreateDirectory(dir);
+        int atOnce = 0, later = 0, rewritten = 0;
+
         for (int i = 0; i < files; i++) {
+            string p = Path.Combine(dir, "Prealloc_" + i + ".Part");
             try {
-                using (var f = NtOpenIf(dir + "\\Prealloc_" + i + ".Part", 1 << 20)) {
-                    f.Write(new byte[5000], 0, 5000);
-                    f.Flush();
-                    if (i % 2 == 0) f.SetLength(0);
+                using (var f = NtOpenIf(p, 1 << 20)) {
+                    if (i % 3 != 0) {
+                        f.Write(new byte[5000], 0, 5000);
+                        f.Flush();
+                    }
+                    if (i % 3 == 1) f.SetLength(0);
                 }
+                if (i / 3 % 3 == 0) { File.Delete(p); atOnce++; }
             } catch (Exception e) { Note("prealloc", e); }
         }
 
-        Thread.Sleep(7000); // let a transaction commit before deleting
+        Thread.Sleep(15000); // let it reach the disk, and the driver forget about the files
 
         for (int i = 0; i < files; i++) {
-            try { File.Delete(Path.Combine(dir, "Prealloc_" + i + ".Part")); } catch (Exception e) { Note("prealloc delete", e); }
+            string p = Path.Combine(dir, "Prealloc_" + i + ".Part");
+            try {
+                if (i / 3 % 3 == 1) { File.Delete(p); later++; }
+                else if (i / 3 % 3 == 2) { WriteInPlace(p, 5000); rewritten++; }
+            } catch (Exception e) { Note("prealloc second pass", e); }
         }
-        return "files=" + files;
+        return "deleted_at_once=" + atOnce + " deleted_later=" + later + " rewritten=" + rewritten;
+    }
+
+    static void WriteInPlace(string path, int length) {
+        using (var f = new FileStream(path, FileMode.Open, FileAccess.Write))
+            f.Write(RandomBytes(new Random(length), length), 0, length);
+    }
+
+    // The same for files that Linux preallocated before Windows ever saw them.
+    public static string LinuxPrealloc(string dir) {
+        var files = Directory.GetFiles(dir);
+        Array.Sort(files, StringComparer.Ordinal);
+        for (int i = 0; i < files.Length; i++) {
+            try {
+                if (i % 4 == 0) File.Delete(files[i]);
+                else if (i % 4 == 1) WriteInPlace(files[i], 5000);
+                else if (i % 4 == 2) File.WriteAllBytes(files[i], new byte[9000]);
+            } catch (Exception e) { Note("linux prealloc", e); }
+        }
+        return "files=" + files.Length;
+    }
+
+    // How long an ordinary open, write and close takes when nothing else is using the file.
+    public static string OpenWriteClose(string dir, int rounds) {
+        Directory.CreateDirectory(dir);
+        string p = Path.Combine(dir, "Timing.Bin");
+        File.WriteAllBytes(p, new byte[rounds]);
+        var t = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; i < rounds; i++) {
+            using (var f = new FileStream(p, FileMode.Open, FileAccess.Write)) {
+                f.Position = i;
+                f.WriteByte(1);
+            }
+        }
+        double ms = t.Elapsed.TotalMilliseconds;
+        int lost = 0;
+        foreach (byte x in File.ReadAllBytes(p)) if (x != 1) lost++;
+        return "rounds=" + rounds + " ms_each=" + (ms / rounds).ToString("0.00") + " lost_writes=" + lost;
     }
 
     // Threads replace the same few files by writing a temp file and renaming it over the top.

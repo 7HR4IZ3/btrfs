@@ -26,6 +26,17 @@ done
 set -x
 sync
 btrfs subvolume snapshot "$tmp/mnt/work" "$tmp/mnt/snap"
+
+# files with space reserved past their end, half of them empty
+mkdir "$tmp/mnt/prealloc"
+set +x
+for i in $(seq 1 200); do
+    f="$tmp/mnt/prealloc/$((i % 2 ? 1 : 2))_$i.Part"
+    head -c $((i % 2 * 5000)) /dev/urandom > "$f"
+    fallocate -n -l 1M "$f"
+done
+set -x
+sync
 umount "$tmp/mnt"
 
 btrfs check "${loop}p1"
