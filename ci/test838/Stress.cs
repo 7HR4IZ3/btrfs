@@ -293,13 +293,19 @@ public static class Stress {
 
     // Threads keep opening, writing one byte to and closing the same few files, so that one is often
     // closing its last handle just as another starts to write.
-    public static string RaceWrite(string dir, int files, int threads, int rounds) {
+    // With keepOpen, another handle to each file stays open, so none of the closes is the last one.
+    public static string RaceWrite(string dir, int files, int threads, int rounds, bool keepOpen) {
         Directory.CreateDirectory(dir);
         int failed = 0, lost = 0;
         var wrote = new bool[threads, rounds];
+        var lostPages = new HashSet<string>();
+        var kept = new List<FileStream>();
 
-        for (int i = 0; i < files; i++)
-            File.WriteAllBytes(Path.Combine(dir, "Write_" + i + ".Bin"), new byte[threads * rounds]);
+        for (int i = 0; i < files; i++) {
+            string p = Path.Combine(dir, "Write_" + i + ".Bin");
+            File.WriteAllBytes(p, new byte[threads * rounds]);
+            if (keepOpen) kept.Add(new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        }
 
         RunThreads(threads, delegate(int id) {
             for (int i = 0; i < rounds; i++) {
@@ -317,14 +323,19 @@ public static class Stress {
             }
         });
 
+        foreach (var f in kept) f.Dispose();
+
         for (int n = 0; n < files; n++) {
             var b = File.ReadAllBytes(Path.Combine(dir, "Write_" + n + ".Bin"));
             for (int id = 0; id < threads; id++)
                 for (int i = n; i < rounds; i += files)
-                    if (wrote[id, i] && b[id * rounds + i] != 1) lost++;
+                    if (wrote[id, i] && b[id * rounds + i] != 1) {
+                        lost++;
+                        lostPages.Add(n + ":" + (id * rounds + i) / 4096);
+                    }
         }
 
-        return "writes=" + (threads * rounds) + " failed_opens=" + failed + " lost_writes=" + lost;
+        return "writes=" + (threads * rounds) + " failed_opens=" + failed + " lost_writes=" + lost + " lost_pages=" + lostPages.Count;
     }
 
     // Files given more space than they use, some of them emptied again, then all deleted.

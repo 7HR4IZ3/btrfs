@@ -56,7 +56,7 @@ jobs:
           path: disk
       - run: Copy-Item disk/fs.vhdx image.vhdx   # a clean copy for the test suite
       - name: Workload
-        timeout-minutes: 30
+        timeout-minutes: 40
         run: ./ci/test838/run.ps1 -Image disk/fs.vhdx -OutDir disk -Variant ${{ matrix.variant }}
       - uses: actions/upload-artifact@v4
         if: always()
@@ -79,72 +79,112 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
+  # One machine per disk, so that a disk that gets Linux stuck doesn't take the other's result with it
   check:
     needs: windows
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [original, patched]
+    env:
+      VARIANT: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update -q && sudo apt-get install -qy qemu-utils btrfs-progs
       - uses: actions/download-artifact@v4
         with:
-          pattern: result-*
-          path: results
+          name: result-${{ matrix.variant }}
+          path: result
       - uses: actions/download-artifact@v4
         with:
           name: image
-          path: results/result-untouched
+          path: untouched
+      - name: Check the disk
+        run: |
+          mkdir -p logs
+          for v in untouched "$VARIANT"; do
+            dir=result; [ $v = untouched ] && dir=untouched
+            code=0
+            sudo bash ci/test838/check-image.sh $v $dir logs > logs/$v-row.txt 2> logs/$v-stderr.txt || code=$?
+            echo $code > logs/$v-code.txt
+            cat logs/$v-row.txt
+          done
+          cp result/windows.txt "logs/$VARIANT-windows.txt" || true
+      - name: Post the logs
+        if: always()
+        run: |
+          for l in row steps stuck check check-lowmem duplicates data dmesg errors; do
+            bash ci/test838/annotate.sh notice "$VARIANT $l" "logs/$VARIANT-$l.txt"
+          done
+      - name: Post the control's logs
+        if: always()
+        run: |
+          for l in row steps stuck stderr; do
+            bash ci/test838/annotate.sh notice "untouched $l" "logs/untouched-$l.txt"
+          done
+          bash ci/test838/annotate.sh notice "$VARIANT stderr" "logs/$VARIANT-stderr.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: check-${{ matrix.variant }}
+          path: logs
+          retention-days: 14
+
+  verdict:
+    needs: check
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: suite-*
           path: suites
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: check-*
+          path: checks
       - name: Compare the project's own test suite
         run: |
-          mkdir -p logs
-          python3 ci/test838/compare-suites.py suites > logs/suite-diff.txt 2>&1 || true
-          bash ci/test838/annotate.sh notice 'Test suite comparison' logs/suite-diff.txt
-      - name: Check both disks
+          python3 ci/test838/compare-suites.py suites > suite-diff.txt 2>&1 || true
+          bash ci/test838/annotate.sh notice 'Test suite comparison' suite-diff.txt
+      - name: Verdict
         run: |
-          row() { sudo bash ci/test838/check-image.sh "$1" "results/result-$1" logs; }
-          original=0; patched=0; untouched=0
+          code() { cat "checks/check-$1/$2-code.txt" 2>/dev/null || echo 3; }
+          original=$(code original original); patched=$(code patched patched)
+          control=$(( $(code original untouched) | $(code patched untouched) ))   # 1: failed, 2 or more: not checked
           {
             echo '| driver | btrfs check | block group used / free space | duplicate names | data | Linux writing |'
             echo '|---|---|---|---|---|---|'
-          } > summary.md
-          row untouched >> summary.md || untouched=1
-          row original >> summary.md || original=1
-          row patched >> summary.md || patched=1
-          {
+            for v in original patched; do
+              for d in untouched $v; do
+                cat "checks/check-$v/$d-row.txt" 2>/dev/null || echo "| $d | **no result** | | | | |"
+              done
+            done
             echo
-            if grep -q 'no result' summary.md; then
-              echo 'At least one driver was not fully tested, so there is no verdict.'
-            elif [ $untouched -ne 0 ]; then
+            if [ $control -ge 2 ]; then
+              echo 'The control disk was not fully checked, so there is no verdict.'
+            elif [ $control -ne 0 ]; then
               echo 'Even the disk that Windows never touched failed, so the checks themselves are wrong.'
+            elif [ $patched -ge 2 ] || grep -q 'no result' checks/check-patched/patched-row.txt; then
+              echo 'The disk from the patched driver was not fully checked, so there is no verdict.'
+            elif [ $patched -ne 0 ]; then
+              echo 'The patched driver still has problems.'
             elif [ $original -eq 0 ]; then
               echo 'The original driver came out clean, so this run did **not** reproduce #838. A clean patched result proves nothing yet.'
-            elif [ $patched -eq 0 ]; then
-              echo 'The original driver failed and the patched one is clean.'
+            elif [ $original -ge 2 ] || grep -q 'no result' checks/check-original/original-row.txt; then
+              echo 'The patched driver is clean. The disk from the original driver was not fully checked.'
             else
-              echo 'The patched driver still has problems.'
+              echo 'The original driver failed and the patched one is clean.'
             fi
             for v in original patched; do
-              echo; echo "### $v"; echo '```'; cat "results/result-$v/windows.txt" 2>/dev/null || echo 'no log'; echo '```'
+              echo; echo "### $v"; echo '```'; cat "checks/check-$v/$v-windows.txt" 2>/dev/null || echo 'no log'; echo '```'
             done
-          } >> summary.md
+          } > summary.md
           cat summary.md | tee -a "$GITHUB_STEP_SUMMARY"
           bash ci/test838/annotate.sh notice Summary summary.md
-          for v in untouched original patched; do
-            for l in check check-lowmem duplicates dmesg; do
-              bash ci/test838/annotate.sh notice "$v $l" "logs/$v-$l.txt"
-            done
-          done
-          exit $patched
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: check-logs
-          path: |
-            logs
-            summary.md
-          retention-days: 14
+          [ $control -eq 0 ] && [ $patched -eq 0 ]
