@@ -111,6 +111,37 @@ jobs:
         timeout-minutes: 10
         run: ./ci/test838/run.ps1 -Image disk/fs.vhdx -OutDir disk -Variant ${{ matrix.variant }} -HangProbe
 
+  memory:
+    needs: image
+    runs-on: windows-2022
+    timeout-minutes: 40
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [original, patched]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+      - name: Go back to the original source
+        if: matrix.variant == 'original'
+        run: |
+          git checkout $env:BASELINE -- src
+          if ($LASTEXITCODE -ne 0) { throw 'could not check out the original source' }
+      - run: ./ci/test838/build.ps1
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: disk
+      - name: Look for kernel memory left behind
+        timeout-minutes: 25
+        run: ./ci/test838/run.ps1 -Image disk/fs.vhdx -OutDir disk -Variant ${{ matrix.variant }} -MemoryProbe
+
   # One machine per disk, so that a disk that gets Linux stuck doesn't take the other's result with it
   check:
     needs: windows

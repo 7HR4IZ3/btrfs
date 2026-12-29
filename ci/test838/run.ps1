@@ -1,6 +1,6 @@
 # Loads the freshly built driver on a throwaway CI machine and hammers a test image with it.
 # NEVER run this on a real PC: it replaces the installed driver and trusts a throwaway certificate.
-param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$OutDir, [string]$Variant = 'patched', [switch]$HangProbe)
+param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$OutDir, [string]$Variant = 'patched', [switch]$HangProbe, [switch]$MemoryProbe)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This script only runs on GitHub Actions.' }
 . "$PSScriptRoot\annotate.ps1"
@@ -57,28 +57,32 @@ if ((Get-FileHash $installed).Hash -ne (Get-FileHash "$pkg\amd64\btrfs.sys").Has
 
 # --- attach the image
 $Image = (Resolve-Path $Image).Path
-Mount-DiskImage $Image | Out-Null
-$vol = $null
-foreach ($i in 1..60) {
-    $vol = Get-CimInstance Win32_Volume | Where-Object FileSystem -eq 'Btrfs' | Select-Object -First 1
-    if ($vol) { break }
-    Start-Sleep 1
+function Mount-Image {
+    Mount-DiskImage $Image | Out-Null
+    $vol = $null
+    foreach ($i in 1..60) {
+        $vol = Get-CimInstance Win32_Volume | Where-Object FileSystem -eq 'Btrfs' | Select-Object -First 1
+        if ($vol) { break }
+        Start-Sleep 1
+    }
+    if (-not $vol) {
+        $d = @(Get-Disk | Format-Table Number, FriendlyName, PartitionStyle, OperationalStatus, IsOffline, IsReadOnly -AutoSize | Out-String)
+        $d += Get-CimInstance Win32_Volume | Format-Table DeviceID, DriveLetter, FileSystem -AutoSize | Out-String -Width 200
+        $d += Get-PnpDevice | Where-Object InstanceId -match 'btrfs' | Format-Table Status, Problem, InstanceId -AutoSize | Out-String -Width 200
+        $d += sc.exe query btrfs
+        Write-Annotation warning 'Disk state' $d
+        $s = Get-Content "$env:SystemRoot\INF\setupapi.dev.log" -ErrorAction Ignore | Select-String -Pattern 'btrfs|^!' | Select-Object -Last 40 | ForEach-Object Line
+        Write-Annotation warning 'Device install log' $s
+        throw 'the btrfs volume never appeared'
+    }
+    if (-not $vol.DriveLetter) {
+        mountvol.exe R: $vol.DeviceID
+        if ($LASTEXITCODE -ne 0) { throw 'could not give the volume a drive letter' }
+        return 'R:'
+    }
+    $vol.DriveLetter
 }
-if (-not $vol) {
-    $d = @(Get-Disk | Format-Table Number, FriendlyName, PartitionStyle, OperationalStatus, IsOffline, IsReadOnly -AutoSize | Out-String)
-    $d += Get-CimInstance Win32_Volume | Format-Table DeviceID, DriveLetter, FileSystem -AutoSize | Out-String -Width 200
-    $d += Get-PnpDevice | Where-Object InstanceId -match 'btrfs' | Format-Table Status, Problem, InstanceId -AutoSize | Out-String -Width 200
-    $d += sc.exe query btrfs
-    Write-Annotation warning 'Disk state' $d
-    $s = Get-Content "$env:SystemRoot\INF\setupapi.dev.log" -ErrorAction Ignore | Select-String -Pattern 'btrfs|^!' | Select-Object -Last 40 | ForEach-Object Line
-    Write-Annotation warning 'Device install log' $s
-    throw 'the btrfs volume never appeared'
-}
-if (-not $vol.DriveLetter) {
-    mountvol.exe R: $vol.DeviceID
-    if ($LASTEXITCODE -ne 0) { throw 'could not give the volume a drive letter' }
-    $drive = 'R:'
-} else { $drive = $vol.DriveLetter }
+$drive = Mount-Image
 Write-Host "btrfs volume at $drive"
 
 # --- only see whether mixing cached and uncached writes locks the driver up. If it does, nothing can stop
@@ -91,6 +95,8 @@ if ($HangProbe) {
     Write-Annotation notice "Cached and uncached writes ($Variant)" $r
     exit 0
 }
+
+if ($MemoryProbe) { . "$PSScriptRoot\memory.ps1"; exit 0 }
 
 # --- workload
 Add-Type -Path "$PSScriptRoot\Stress.cs"

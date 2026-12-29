@@ -495,6 +495,73 @@ public static class Stress {
         return "rounds=" + rounds + " ms_each=" + (ms / rounds).ToString("0.00") + " lost_writes=" + lost;
     }
 
+    [DllImport("ntdll.dll")]
+    static extern int NtQuerySystemInformation(int cls, IntPtr buf, int length, out int needed);
+
+    // How much kernel memory each of these pool tags has in use: live allocations / MB
+    public static string PoolTags(string tags) {
+        int size = 1 << 20, needed;
+        IntPtr b = Marshal.AllocHGlobal(size);
+        try {
+            while (true) {
+                int status = NtQuerySystemInformation(0x16, b, size, out needed); // SystemPoolTagInformation
+                if (status == 0) break;
+                if (status != unchecked((int)0xC0000004)) throw new IOException("NtQuerySystemInformation", status);
+                size *= 2;
+                Marshal.FreeHGlobal(b);
+                b = Marshal.AllocHGlobal(size);
+            }
+
+            var sb = new StringBuilder();
+            int count = Marshal.ReadInt32(b);
+            foreach (string tag in tags.Split(' ')) {
+                int want = BitConverter.ToInt32(Encoding.ASCII.GetBytes(tag), 0);
+                for (int i = 0; i < count; i++) {
+                    IntPtr e = IntPtr.Add(b, 8 + i * 40); // SYSTEM_POOLTAG on x64
+                    if (Marshal.ReadInt32(e) != want) continue;
+                    uint live = unchecked((uint)Marshal.ReadInt32(e, 4) - (uint)Marshal.ReadInt32(e, 8)
+                                        + (uint)Marshal.ReadInt32(e, 24) - (uint)Marshal.ReadInt32(e, 28));
+                    double mb = (Marshal.ReadInt64(e, 16) + Marshal.ReadInt64(e, 32)) / 1048576.0;
+                    sb.AppendFormat("{0}={1}/{2:0.0}MB ", tag, live, mb);
+                    break;
+                }
+            }
+            return sb.ToString().Trim();
+        } finally { Marshal.FreeHGlobal(b); }
+    }
+
+    public static int MakeFiles(string dir, int count) {
+        for (int i = 0; i < count; i++) {
+            string d = Path.Combine(dir, "Dir" + i / 100);
+            if (i % 100 == 0) Directory.CreateDirectory(d);
+            File.WriteAllBytes(Path.Combine(d, "File" + i + ".Bin"), new byte[3000]);
+        }
+        return count;
+    }
+
+    static FileStream OpenRead(string path) {
+        var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        f.ReadByte();
+        return f;
+    }
+
+    // Goes through every file once. how: list = only list the folders, read = open, read and close,
+    // overlap = open it a second time before closing the first handle, as a virus scanner might
+    public static int Visit(string dir, string how) {
+        int n = 0;
+        foreach (string fn in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)) {
+            n++;
+            if (how == "read") OpenRead(fn).Dispose();
+            else if (how == "overlap") {
+                var first = OpenRead(fn);
+                var second = OpenRead(fn);
+                first.Dispose();
+                second.Dispose();
+            }
+        }
+        return n;
+    }
+
     // Threads replace the same few files by writing a temp file and renaming it over the top.
     public static void RaceReplace(string dir, int threads, int rounds) {
         Directory.CreateDirectory(dir);
