@@ -704,6 +704,42 @@ static int stop_linux(int disk_id)
 	return ret ? -1 : 0;
 }
 
+/* ---- crashes: says where, as offsets into this program that addr2line understands ---- */
+
+static LONG CALLBACK report_crash(EXCEPTION_POINTERS *e)
+{
+	static volatile LONG once;
+	const EXCEPTION_RECORD *r = e->ExceptionRecord;
+	const char *image = (const char *)GetModuleHandleA(NULL);
+	const IMAGE_NT_HEADERS *nt = (const void *)(image + ((const IMAGE_DOS_HEADER *)image)->e_lfanew);
+	uintptr_t start = (uintptr_t)image, size = nt->OptionalHeader.SizeOfImage;
+	uintptr_t ip = e->ContextRecord->Rip;
+	const uintptr_t *sp = (const void *)(e->ContextRecord->Rsp & ~(uintptr_t)7);
+	const uintptr_t *end = ((NT_TIB *)NtCurrentTeb())->StackBase;
+	static char text[4096];
+	int n, found = 0;
+	DWORD done;
+
+	if ((r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && r->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) ||
+	    InterlockedExchange(&once, 1))
+		return EXCEPTION_CONTINUE_SEARCH;
+
+	n = snprintf(text, sizeof(text), "\ncrash: code %lx, %s address %llx, thread %lu, at %s%llx\ncrash stack:",
+		     r->ExceptionCode, r->NumberParameters && r->ExceptionInformation[0] ? "writing or running" : "reading",
+		     r->NumberParameters > 1 ? (unsigned long long)r->ExceptionInformation[1] : 0, GetCurrentThreadId(),
+		     ip - start < size ? "+" : "other module ", (unsigned long long)(ip - start < size ? ip - start : ip));
+	for (; sp < end && found < 60; sp++) {
+		if (*sp - start < size) {
+			n += snprintf(text + n, sizeof(text) - n, " +%llx", (unsigned long long)(*sp - start));
+			found++;
+		}
+	}
+	n += snprintf(text + n, sizeof(text) - n, "\n");
+	WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, n, &done, NULL);
+
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static int usage(void)
 {
 	fprintf(stderr,
@@ -727,6 +763,7 @@ int main(int argc, char **argv)
 
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
+	AddVectoredExceptionHandler(1, report_crash);
 
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--ro")) ro = true;

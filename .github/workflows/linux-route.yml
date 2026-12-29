@@ -51,6 +51,8 @@ jobs:
           grep -B2 -A6 'warning:.*' build.log | grep -A6 linuxbtrfs.c > warnings.txt || true
           bash ci/annotate.sh warning 'Compiler warnings' warnings.txt
           cp winfsp.msi dist/
+          sudo apt-get install -qy btrfs-progs
+          truncate -s 600M dist/small.img && mkfs.btrfs -q --rootdir src dist/small.img
       - uses: actions/upload-artifact@v4
         with:
           name: program
@@ -107,6 +109,26 @@ jobs:
           name: result-${{ matrix.scenario }}
           path: C:\test
           retention-days: 3
+
+  # starts and stops it over and over
+  restarts:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: program
+          path: C:\program
+      - name: Install WinFsp
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/i', 'C:\program\winfsp.msi', '/qn', '/norestart' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec ended with $($p.ExitCode)" }
+      - run: ./ci/restarts.ps1 -Program C:\program -OutDir C:\test
 
   check:
     needs: windows
