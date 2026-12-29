@@ -1,11 +1,11 @@
 #!/bin/bash
 # Makes the throwaway btrfs disk that Windows will write to. Run as root.
-# Usage: make-image.sh <output.vhdx>
+# Usage: [SIZE=8G] [ZSTD=1] make-image.sh <output.vhdx>
 set -euxo pipefail
 out=$1
 tmp=$(mktemp -d)
 
-truncate -s 8G "$tmp/disk.raw"
+truncate -s "${SIZE:-8G}" "$tmp/disk.raw"
 parted -s "$tmp/disk.raw" mklabel gpt mkpart linux btrfs 1MiB 100%
 loop=$(losetup -fP --show "$tmp/disk.raw")
 udevadm settle
@@ -37,6 +37,20 @@ for i in $(seq 1 200); do
 done
 set -x
 sync
+
+# compressed files of all sizes, and what should be in them
+if [ -n "${ZSTD:-}" ]; then
+    mkdir "$tmp/mnt/zstd"
+    btrfs property set "$tmp/mnt/zstd" compression zstd
+    set +x
+    for i in $(seq 1 600); do
+        seq -f "line %.0f of file $i" 1 $((i % 3 ? RANDOM % 9000 + 1 : RANDOM % 60 + 1)) > "$tmp/mnt/zstd/Text_$i.Txt"
+    done
+    set -x
+    (cd "$tmp/mnt/zstd" && sha256sum *) > "$tmp/mnt/zstd.sha256"
+    sync
+    [ "$(btrfs inspect-internal dump-tree -t 5 "${loop}p1" | grep -c "compression 3")" -gt 300 ]
+fi
 umount "$tmp/mnt"
 
 btrfs check "${loop}p1"

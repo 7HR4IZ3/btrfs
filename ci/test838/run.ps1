@@ -1,6 +1,6 @@
 # Loads the freshly built driver on a throwaway CI machine and hammers a test image with it.
 # NEVER run this on a real PC: it replaces the installed driver and trusts a throwaway certificate.
-param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$OutDir, [string]$Variant = 'patched', [switch]$HangProbe, [switch]$MemoryProbe, [switch]$DefenderProbe)
+param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$OutDir, [string]$Variant = 'patched', [switch]$HangProbe, [switch]$MemoryProbe, [switch]$DefenderProbe, [string]$Scenario)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This script only runs on GitHub Actions.' }
 . "$PSScriptRoot\annotate.ps1"
@@ -82,18 +82,20 @@ function Mount-Image {
     }
     $vol.DriveLetter
 }
-# Mounts the volume again, read-only this time. The script block runs while it is not mounted.
-function Mount-ReadOnly([scriptblock]$Between) {
+# Mounts the volume again with other settings. The script block runs while it is not mounted.
+function Mount-Again([hashtable]$Settings, [scriptblock]$Between) {
     $keys = @(Get-ChildItem $svc | Where-Object PSChildName -match '^\{?[0-9a-f-]{36}\}?$')
     if (-not $keys) { throw 'no registry key for the volume' }
-    $keys | ForEach-Object { New-ItemProperty $_.PSPath -Name Readonly -PropertyType DWord -Value 1 -Force | Out-Null }
+    foreach ($k in $keys) { foreach ($s in $Settings.Keys) { New-ItemProperty $k.PSPath -Name $s -PropertyType DWord -Value $Settings[$s] -Force | Out-Null } }
     fsutil.exe volume dismount $drive | Out-Host
     Dismount-DiskImage $Image | Out-Null
     if ($drive -eq 'R:') { mountvol.exe R: /D | Out-Host }
     Start-Sleep 5
     if ($Between) { & $Between | Out-Null }
-
-    $new = Mount-Image
+    Mount-Image
+}
+function Mount-ReadOnly([scriptblock]$Between) {
+    $new = Mount-Again @{ Readonly = 1 } $Between
     $writable = try { [IO.File]::WriteAllText("$new\x", 'x'); $true } catch { $false }
     if ($writable) { throw 'the volume is not read-only' }
     $new
@@ -114,6 +116,7 @@ if ($HangProbe) {
 
 if ($MemoryProbe) { . "$PSScriptRoot\memory.ps1"; exit 0 }
 if ($DefenderProbe) { . "$PSScriptRoot\defender.ps1"; exit 0 }
+if ($Scenario) { . "$PSScriptRoot\more.ps1"; exit 0 }
 
 # --- workload
 Add-Type -Path "$PSScriptRoot\Stress.cs"

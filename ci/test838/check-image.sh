@@ -1,6 +1,7 @@
 #!/bin/bash
 # Checks a disk after Windows has written to it. Run as root.
 # Usage: check-image.sh <name> <dir with fs.vhdx, manifest.sha256, windows.txt> <log dir>
+# RM_FIRST=1 makes Linux delete before it writes, for full disks, and DD_MB is how much it writes.
 # Prints one summary row. Exits 1 if anything is wrong, or 2 if a command got stuck.
 set -uo pipefail
 export LC_ALL=C
@@ -50,6 +51,8 @@ limit() {
 [ "$name" = untouched ] || grep -q '^detached cleanly' "$in/windows.txt" 2>/dev/null || fail "Windows run did not finish"
 
 tmp=$(mktemp -d)
+# a disk image that was cut off has its own log to replay first
+case $name in *-cut*) limit 300 qemu-img check -r all "$in/fs.vhdx" > "$logs/$name-replay.txt" 2>&1;; esac
 limit 300 qemu-img convert -O raw "$in/fs.vhdx" "$tmp/disk.raw" > /dev/null 2>&1 || fail "could not convert the disk"
 loop=$(losetup -fP --show "$tmp/disk.raw") || fail "losetup"
 udevadm settle
@@ -68,6 +71,9 @@ sed -nE 's/.*extent\[[0-9]+, ([0-9]+)\] referencer count mismatch \(root:? ([0-9
     "$logs/$name-check-lowmem.txt" | sort | uniq -c | sort -rn > "$logs/$name-leaks.txt"
 leaks=$(awk '{ n += $1 } END { print n + 0 }' "$logs/$name-leaks.txt")
 [ "$leaks" -gt 0 ] && check="$check, $leaks leaked"
+
+# how many pieces of files are compressed, and how (3 is zstd)
+case $name in *zstd*|untouched) btrfs inspect-internal dump-tree -t 5 "$dev" 2> /dev/null | grep -oE "compression [0-9]" | sort | uniq -c > "$logs/$name-compressed.txt";; esac
 
 # 2. mount it read-only: duplicate names, and does Linux read what Windows wrote?
 mkdir "$tmp/mnt"
@@ -92,7 +98,8 @@ fi
 
 # 3. let Linux write to it, which is what trips the kernel's own checks
 linux_write() {
-    limit 300 dd if=/dev/urandom of="$tmp/mnt/linux.bin" bs=1M count=600 status=none &&
+    [ -z "${RM_FIRST:-}" ] || { limit 300 rm -rf "$tmp"/mnt/{windows,prealloc,work/*} && limit 300 sync -f "$tmp/mnt"; } || return 1
+    limit 300 dd if=/dev/urandom of="$tmp/mnt/linux.bin" bs=1M count="${DD_MB:-600}" status=none &&
     limit 300 rm "$tmp/mnt/linux.bin" &&
     limit 300 rm -rf "$tmp"/mnt/{windows,prealloc,work/*} &&
     limit 300 sync -f "$tmp/mnt" &&

@@ -1,0 +1,113 @@
+# Compressed files, a full disk and power cuts, for the original and the patched driver.
+name: test-838-more
+on:
+  push:
+    branches: [test-838]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASELINE: 2eee38d   # upstream commit the patches are based on
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -qy qemu-utils btrfs-progs parted
+      - run: sudo env SIZE=2G ZSTD=1 bash ci/test838/make-image.sh "$PWD/fs.vhdx" && sudo chown "$USER" fs.vhdx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: fs.vhdx
+          retention-days: 3
+
+  windows:
+    needs: image
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [zstd, full, crash]
+        variant: [original, patched]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+      - name: Go back to the original source
+        if: matrix.variant == 'original'
+        run: |
+          git checkout $env:BASELINE -- src
+          if ($LASTEXITCODE -ne 0) { throw 'could not check out the original source' }
+      - run: ./ci/test838/build.ps1
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: C:\more
+      - name: Workload
+        timeout-minutes: 25
+        run: ./ci/test838/run.ps1 -Image C:\more\fs.vhdx -OutDir C:\more -Variant ${{ matrix.variant }} -Scenario ${{ matrix.scenario }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.scenario }}-${{ matrix.variant }}
+          path: C:\more
+          retention-days: 3
+
+  check:
+    needs: windows
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [zstd, full, crash]
+        variant: [original, patched]
+    env:
+      NAME: ${{ matrix.scenario }}-${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -qy qemu-utils btrfs-progs
+      - uses: actions/download-artifact@v4
+        with:
+          name: result-${{ matrix.scenario }}-${{ matrix.variant }}
+          path: result
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: untouched
+      - name: Check the disks
+        run: |
+          mkdir -p logs
+          run() { sudo env RM_FIRST=1 DD_MB=300 bash ci/test838/check-image.sh "$1" "$2" logs 2> "logs/$1-stderr.txt" | tee -a logs/rows.txt; return "${PIPESTATUS[0]}"; }
+          run untouched untouched || echo 'The control failed, so the checks themselves are wrong.' | tee -a logs/rows.txt
+          bad=0
+          if [ "${{ matrix.scenario }}" = crash ]; then
+            for i in 1 2 3; do run "$NAME-cut$i" "result/cut$i" || bad=1; done
+          else
+            run "$NAME" result || bad=1
+          fi
+          exit $bad
+      - name: Post the logs
+        if: always()
+        run: |
+          bash ci/test838/annotate.sh notice "$NAME rows" logs/rows.txt
+          for f in logs/$NAME*.txt logs/untouched-compressed.txt; do
+            case $f in *-check-lowmem.txt|*-steps.txt) continue;; esac
+            bash ci/test838/annotate.sh notice "$(basename "$f" .txt)" "$f"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: check-${{ matrix.scenario }}-${{ matrix.variant }}
+          path: logs
+          retention-days: 14
