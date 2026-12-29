@@ -114,12 +114,13 @@ jobs:
   memory:
     needs: image
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 40
     continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
         variant: [original, patched]
+        probe: [Memory, Defender]
     defaults:
       run:
         shell: pwsh
@@ -139,8 +140,8 @@ jobs:
           name: image
           path: disk
       - name: Look for kernel memory left behind
-        timeout-minutes: 45
-        run: ./ci/test838/run.ps1 -Image disk/fs.vhdx -OutDir disk -Variant ${{ matrix.variant }} -MemoryProbe
+        timeout-minutes: 25
+        run: ./ci/test838/run.ps1 -Image disk/fs.vhdx -OutDir disk -Variant ${{ matrix.variant }} -${{ matrix.probe }}Probe
 
   # One machine per disk, so that a disk that gets Linux stuck doesn't take the other's result with it
   check:
