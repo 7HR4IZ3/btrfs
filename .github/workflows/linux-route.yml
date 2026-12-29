@@ -22,7 +22,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo mkdir -p /opt/msys2-cross && sudo chown "$USER" /opt/msys2-cross
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: cache
         with:
           path: |
             /home/runner/lkl-out
@@ -33,8 +34,19 @@ jobs:
       - run: |
           curl -fsSL --retry 5 -o winfsp.msi "$WINFSP_URL"
           echo "$WINFSP_SHA256  winfsp.msi" | sha256sum -c
-      - name: Build
-        run: bash ci/build.sh winfsp.msi dist > build.log 2>&1 || { tail -n 200 build.log; tail -n 45 build.log > tail.txt; bash ci/annotate.sh error 'Build failed' tail.txt; exit 1; }
+      - name: Build LKL
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash ci/build.sh lkl > lkl.log 2>&1 || { tail -n 300 lkl.log; tail -c 3400 lkl.log > tail.txt; bash ci/annotate.sh error 'LKL build failed' tail.txt; exit 1; }
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            /home/runner/lkl-out
+            /home/runner/lkl-binutils
+            /opt/msys2-cross
+          key: lkl-${{ env.LKL_SHA }}-${{ hashFiles('patches/*') }}-1
+      - name: Build the program
+        run: bash ci/build.sh program winfsp.msi dist > build.log 2>&1 || { cat build.log; grep -E 'error|undefined|fatal' build.log | head -n 40 > tail.txt; tail -n 8 build.log >> tail.txt; bash ci/annotate.sh error 'Build failed' tail.txt; exit 1; }
       - run: |
           grep -B2 -A6 'warning:.*' build.log | grep -A6 linuxbtrfs.c > warnings.txt || true
           bash ci/annotate.sh warning 'Compiler warnings' warnings.txt

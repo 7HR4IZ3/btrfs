@@ -1,24 +1,30 @@
 #!/bin/bash
 # Builds linuxbtrfs.exe on Ubuntu. LKL and its compilers take long to build, so the workflow caches $OUT and them.
-# Usage: LKL_SHA=... OUT=dir build.sh <winfsp.msi> <output dir>
+# Usage: LKL_SHA=... OUT=dir build.sh lkl
+#        OUT=dir build.sh program <winfsp.msi> <output dir>
 set -euxo pipefail
-msi=$(realpath "$1"); mkdir -p "$2"; dest=$(realpath "$2")
 here=$(realpath "$(dirname "$0")/..")
 cross=/opt/msys2-cross binutils=$HOME/lkl-binutils
 
-if [ ! -f "$OUT/liblkl.a" ]; then
+if [ "$1" = lkl ]; then
     mkdir -p "$RUNNER_TEMP/lkl" && cd "$RUNNER_TEMP/lkl"
     git init -q .
     git fetch -q --depth 1 https://github.com/lkl/linux "$LKL_SHA"
     git checkout -q FETCH_HEAD
     for p in "$here"/patches/*.patch; do git apply -v "$p"; done
-    GITHUB_PATH= MSYS_CROSS_PREFIX=$cross BINUTILS_PREFIX=$binutils tools/lkl/scripts/win64-toolchain.sh
+    # the packages it depends on have been split up since, so that some of their files are in two of them
+    sed -i "s/-Sy --noconfirm/-Sy --overwrite '*' --noconfirm/" tools/lkl/scripts/win64-toolchain.sh
+    grep -q overwrite tools/lkl/scripts/win64-toolchain.sh
+    GITHUB_PATH= MSYS_CROSS_RELEASE=build-20261213.1 MSYS_CROSS_PREFIX=$cross BINUTILS_PREFIX=$binutils tools/lkl/scripts/win64-toolchain.sh
     export PATH="$binutils/bin:$cross/bin:$PATH"
     make -j"$(nproc)" -C tools/lkl CROSS_COMPILE=x86_64-w64-mingw32- "$PWD/tools/lkl/liblkl.a"
     grep -E 'CONFIG_(BTRFS_FS|ZSTD_COMPRESS|MMU|SMP|HZ|64BIT)=' .config || true
     mkdir -p "$OUT"
     cp -r tools/lkl/liblkl.a tools/lkl/include .config "$OUT/"
+    exit 0
 fi
+
+msi=$(realpath "$2"); mkdir -p "$3"; dest=$(realpath "$3")
 
 export PATH="$binutils/bin:$cross/bin:$PATH"
 rm -rf "$RUNNER_TEMP/winfsp"; mkdir "$RUNNER_TEMP/winfsp"
