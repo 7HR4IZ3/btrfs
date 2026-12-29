@@ -8,8 +8,8 @@ trap { Write-Annotation error 'restarts failed' @("$_", $_.InvocationInfo.Positi
 $env:PATH += ";${env:ProgramFiles(x86)}\WinFsp\bin"
 New-Item $OutDir -ItemType Directory -Force | Out-Null
 
-$all = 1..$Workers | ForEach-Object -ThrottleLimit $Workers -ErrorAction Continue -Parallel {
-    $ErrorActionPreference = 'Continue'   # each problem is counted below, and must not end the others
+$ErrorActionPreference = 'Continue'   # what goes wrong in there is counted, and must not end it
+$all = 1..$Workers | ForEach-Object -ThrottleLimit $Workers -Parallel {
     $id = $_; $dir = $using:OutDir
     $image = "$dir\$id.img"
     Copy-Item "$using:Program\small.img" $image
@@ -27,6 +27,7 @@ $all = 1..$Workers | ForEach-Object -ThrottleLimit $Workers -ErrorAction Continu
         if ($code -eq 0 -and $clean) { Remove-Item "$log.*" -ErrorAction Ignore }
     }
 }
+$ErrorActionPreference = 'Stop'
 $bad = @($all | Where-Object { $_.Code -ne 0 -or -not $_.Clean })
 $ms = $all | Measure-Object Ms -Average -Maximum
 $summary = "runs=$(@($all).Count) failed=$($bad.Count) ms_each=$([math]::Round($ms.Average)) slowest=$($ms.Maximum)"
