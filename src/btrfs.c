@@ -2596,10 +2596,12 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
                     } else if (FileObject->Flags & FO_CACHE_SUPPORTED && FileObject->SectionObjectPointer->DataSectionObject)
                         purge_cache = true;
                 }
-
-                if (fcb->Vcb && fcb != fcb->Vcb->volume_fcb)
-                    uninitialize_cache_map = true;
             }
+
+            // Do this for every handle and not just the last one. The cache map holds a reference to the
+            // file object that created it, so if we waited for drv_close it might never be called.
+            if (fcb->Vcb && fcb != fcb->Vcb->volume_fcb)
+                uninitialize_cache_map = true;
         }
 
         if (locked)
