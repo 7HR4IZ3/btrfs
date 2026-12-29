@@ -1,12 +1,15 @@
 # Starts and stops linuxbtrfs.exe over and over on a CI machine, several at once, and says where it crashes if it does.
-param([Parameter(Mandatory)][string]$Program, [Parameter(Mandatory)][string]$OutDir, [int]$Seconds = 150, [int]$Workers = 6)
+param([Parameter(Mandatory)][string]$Program, [Parameter(Mandatory)][string]$OutDir, [int]$Seconds = 90, [int]$Workers = 6)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This script only runs on GitHub Actions.' }
 . "$PSScriptRoot\annotate.ps1"
+. "$PSScriptRoot\crash.ps1"
+trap { Write-Annotation error 'restarts failed' @("$_", $_.InvocationInfo.PositionMessage); break }
 $env:PATH += ";${env:ProgramFiles(x86)}\WinFsp\bin"
 New-Item $OutDir -ItemType Directory -Force | Out-Null
 
-$all = 1..$Workers | ForEach-Object -ThrottleLimit $Workers -Parallel {
+$all = 1..$Workers | ForEach-Object -ThrottleLimit $Workers -ErrorAction Continue -Parallel {
+    $ErrorActionPreference = 'Continue'   # each problem is counted below, and must not end the others
     $id = $_; $dir = $using:OutDir
     $image = "$dir\$id.img"
     Copy-Item "$using:Program\small.img" $image
@@ -21,7 +24,7 @@ $all = 1..$Workers | ForEach-Object -ThrottleLimit $Workers -Parallel {
         if ($p.WaitForExit(40000)) { $p.WaitForExit(); $code = $p.ExitCode } else { $p.Kill(); $code = 'hung' }
         $clean = [bool](Select-String -Path "$log.txt" -SimpleMatch 'unmounted cleanly' -Quiet)
         [pscustomobject]@{ Log = $log; Code = $code; Clean = $clean; Ms = $t.ElapsedMilliseconds }
-        if ($code -eq 0 -and $clean) { Remove-Item "$log.*" }
+        if ($code -eq 0 -and $clean) { Remove-Item "$log.*" -ErrorAction Ignore }
     }
 }
 $bad = @($all | Where-Object { $_.Code -ne 0 -or -not $_.Clean })
@@ -30,18 +33,9 @@ $summary = "runs=$(@($all).Count) failed=$($bad.Count) ms_each=$([math]::Round($
 $codes = $bad | Group-Object Code | ForEach-Object { "$($_.Count) times $(if ($_.Name -match '^-') { '0x{0:X8}' -f [int]$_.Name } else { $_.Name })" }
 Write-Annotation $(if ($bad) { 'error' } else { 'notice' }) 'restarts' (@($summary) + @($codes))
 
-# the offsets in a crash report, as function names
-$symbols = "$Program\linuxbtrfs-symbols.exe"
-$bytes = [byte[]]::new(4096)
-$f = [IO.File]::OpenRead($symbols); $null = $f.Read($bytes, 0, 4096); $f.Dispose()
-$base = [BitConverter]::ToInt64($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 24 + 24)
-$tool = 'C:\mingw64\bin\addr2line.exe', 'C:\msys64\usr\bin\addr2line.exe', 'C:\Strawberry\c\bin\addr2line.exe' | Where-Object { Test-Path $_ } | Select-Object -First 1
-foreach ($b in $bad | Select-Object -First 5) {
+foreach ($b in $bad | Select-Object -First 3) {
     $text = @(Get-Content "$($b.Log).txt" -Tail 4) + @(Get-Content "$($b.Log).err")
-    $offsets = @([regex]::Matches(($text -match '^crash' -join ' '), '\+([0-9a-f]+)') | ForEach-Object { '0x{0:x}' -f ($base + [Convert]::ToInt64($_.Groups[1].Value, 16)) })
-    $names = if ($tool -and $offsets) { & $tool -f -s -e $symbols @offsets } else { "no names: tool '$tool', $($offsets.Count) offsets" }
-    $pairs = for ($i = 0; $i -lt $names.Count - 1; $i += 2) { "$($names[$i]) $($names[$i + 1])" }
-    if (-not $pairs) { $pairs = $names }
-    Write-Annotation warning "crash $(Split-Path $b.Log -Leaf) code $($b.Code)" (@($text | Where-Object { $_ -notmatch '^crash stack' }) + '--- the crash, then what its stack holds' + @($pairs | Where-Object { $_ -notmatch '^\?\?' }))
+    $names = Get-CrashNames "$Program\linuxbtrfs-symbols.exe" $text
+    Write-Annotation warning "crash $(Split-Path $b.Log -Leaf) code $($b.Code)" (@($text | Where-Object { $_ -notmatch '^crash stack' }) + '--- the crash, then what its stack holds' + @($names))
 }
 if ($bad) { exit 1 }

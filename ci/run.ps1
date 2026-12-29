@@ -3,12 +3,14 @@ param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$OutDi
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This script only runs on GitHub Actions.' }
 . "$PSScriptRoot\annotate.ps1"
+. "$PSScriptRoot\crash.ps1"
 $log = "$OutDir\windows.txt"
 $out = "$OutDir\linuxbtrfs.txt"
 trap {
     $t = @("$_", $_.InvocationInfo.PositionMessage, '--- steps') + @(Get-Content $log -ErrorAction Ignore)
     Write-Annotation error "$Scenario failed" $t
     Write-Annotation error "$Scenario program output" @(Get-Content "$out*" -ErrorAction Ignore | Select-Object -Last 45)
+    Write-Annotation error "$Scenario crash" @(Get-CrashNames ($Exe -replace '\.exe$', '-symbols.exe') @(Get-Content "$out*" -ErrorAction Ignore))
     break
 }
 Add-Type -Path "$PSScriptRoot\Stress.cs", "$PSScriptRoot\More.cs"
