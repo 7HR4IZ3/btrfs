@@ -1,0 +1,145 @@
+# Linux's own btrfs code on Windows: builds linuxbtrfs.exe, uses it on throwaway disks, and lets Linux check them.
+name: linux-route
+on:
+  push:
+    branches: [linux-route]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LKL_SHA: 81e4bf92d7b9af95ddf37b11908824e6dc3f4913
+  WINFSP_URL: https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi
+  WINFSP_SHA256: 36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      OUT: /home/runner/lkl-out
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo mkdir -p /opt/msys2-cross && sudo chown "$USER" /opt/msys2-cross
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/lkl-out
+            /home/runner/lkl-binutils
+            /opt/msys2-cross
+          key: lkl-${{ env.LKL_SHA }}-${{ hashFiles('patches/*') }}-1
+      - run: sudo apt-get update -q && sudo apt-get install -qy msitools bc flex bison libelf-dev libssl-dev texinfo
+      - run: |
+          curl -fsSL --retry 5 -o winfsp.msi "$WINFSP_URL"
+          echo "$WINFSP_SHA256  winfsp.msi" | sha256sum -c
+      - name: Build
+        run: bash ci/build.sh winfsp.msi dist > build.log 2>&1 || { tail -n 200 build.log; tail -n 45 build.log > tail.txt; bash ci/annotate.sh error 'Build failed' tail.txt; exit 1; }
+      - run: |
+          grep -B2 -A6 'warning:.*' build.log | grep -A6 linuxbtrfs.c > warnings.txt || true
+          bash ci/annotate.sh warning 'Compiler warnings' warnings.txt
+          cp winfsp.msi dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: program
+          path: dist
+          retention-days: 14
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        size: [2G, 8G]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -qy qemu-utils btrfs-progs parted
+      - run: sudo env SIZE=${{ matrix.size }} ZSTD=1 bash ci/make-image.sh "$PWD/fs.vhdx" && sudo chown "$USER" fs.vhdx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.size }}
+          path: fs.vhdx
+          retention-days: 3
+
+  windows:
+    needs: [build, image]
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [main, races, zstd, full, crash]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: program
+          path: C:\program
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-${{ matrix.scenario == 'main' && '8G' || '2G' }}
+          path: C:\test
+      - name: Install WinFsp
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/i', 'C:\program\winfsp.msi', '/qn', '/norestart' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec ended with $($p.ExitCode)" }
+      - name: Workload
+        timeout-minutes: 30
+        run: ./ci/run.ps1 -Image C:\test\fs.vhdx -OutDir C:\test -Exe C:\program\linuxbtrfs.exe -Scenario ${{ matrix.scenario }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.scenario }}
+          path: C:\test
+          retention-days: 3
+
+  check:
+    needs: windows
+    if: ${{ !cancelled() && needs.windows.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [main, races, zstd, full, crash]
+    env:
+      NAME: ${{ matrix.scenario }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -qy qemu-utils btrfs-progs
+      - uses: actions/download-artifact@v4
+        with:
+          name: result-${{ matrix.scenario }}
+          path: result
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-${{ matrix.scenario == 'main' && '8G' || '2G' }}
+          path: untouched
+      - name: Check the disks
+        run: |
+          mkdir -p logs
+          run() { sudo env RM_FIRST=1 DD_MB=300 bash ci/check-image.sh "$1" "$2" logs 2> "logs/$1-stderr.txt" | tee -a logs/rows.txt; return "${PIPESTATUS[0]}"; }
+          run untouched untouched || echo 'The control failed, so the checks themselves are wrong.' | tee -a logs/rows.txt
+          bad=0
+          run "$NAME" result || bad=1
+          if [ "$NAME" = crash ]; then
+            for i in 1 2 3; do run "$NAME-cut$i" "result/cut$i" || bad=1; done
+          fi
+          exit $bad
+      - name: Post the logs
+        if: always()
+        run: |
+          bash ci/annotate.sh notice "$NAME rows" logs/rows.txt
+          for f in logs/$NAME*.txt; do
+            case $f in *-check-lowmem.txt|*-steps.txt) continue;; esac
+            bash ci/annotate.sh notice "$(basename "$f" .txt)" "$f"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: check-${{ matrix.scenario }}
+          path: logs
+          retention-days: 14

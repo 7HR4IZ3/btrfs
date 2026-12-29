@@ -1,0 +1,34 @@
+#!/bin/bash
+# Builds linuxbtrfs.exe on Ubuntu. LKL and its compilers take long to build, so the workflow caches $OUT and them.
+# Usage: LKL_SHA=... OUT=dir build.sh <winfsp.msi> <output dir>
+set -euxo pipefail
+msi=$(realpath "$1"); mkdir -p "$2"; dest=$(realpath "$2")
+here=$(realpath "$(dirname "$0")/..")
+cross=/opt/msys2-cross binutils=$HOME/lkl-binutils
+
+if [ ! -f "$OUT/liblkl.a" ]; then
+    mkdir -p "$RUNNER_TEMP/lkl" && cd "$RUNNER_TEMP/lkl"
+    git init -q .
+    git fetch -q --depth 1 https://github.com/lkl/linux "$LKL_SHA"
+    git checkout -q FETCH_HEAD
+    for p in "$here"/patches/*.patch; do git apply -v "$p"; done
+    GITHUB_PATH= MSYS_CROSS_PREFIX=$cross BINUTILS_PREFIX=$binutils tools/lkl/scripts/win64-toolchain.sh
+    export PATH="$binutils/bin:$cross/bin:$PATH"
+    make -j"$(nproc)" -C tools/lkl CROSS_COMPILE=x86_64-w64-mingw32- "$PWD/tools/lkl/liblkl.a"
+    grep -E 'CONFIG_(BTRFS_FS|ZSTD_COMPRESS|MMU|SMP|HZ|64BIT)=' .config || true
+    mkdir -p "$OUT"
+    cp -r tools/lkl/liblkl.a tools/lkl/include .config "$OUT/"
+fi
+
+export PATH="$binutils/bin:$cross/bin:$PATH"
+rm -rf "$RUNNER_TEMP/winfsp"; mkdir "$RUNNER_TEMP/winfsp"
+msiextract -C "$RUNNER_TEMP/winfsp" "$msi" > /dev/null
+dll=$(find "$RUNNER_TEMP/winfsp" -name winfsp-x64.dll | head -n1)
+inc=$(dirname "$(find "$RUNNER_TEMP/winfsp" -path '*fuse/fuse.h' | head -n1)")/..
+
+# the linker options are the ones LKL uses for its own Windows programs
+x86_64-w64-mingw32-gcc -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-strict-aliasing \
+    -D__USE_MINGW_ANSI_STDIO=1 -I"$OUT/include" -I"$OUT/include/mingw32" -I"$inc" \
+    -Wl,--enable-auto-image-base -Wl,--image-base -Wl,0x10000000 -Wl,--enable-auto-import -s \
+    -o "$dest/linuxbtrfs.exe" "$here/src/linuxbtrfs.c" "$OUT/liblkl.a" "$dll" -lws2_32
+ls -l "$dest"

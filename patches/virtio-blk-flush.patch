@@ -1,0 +1,21 @@
+--- a/tools/lkl/lib/virtio_blk.c	2026-12-29 16:20:51.283706500 +0100
++++ b/tools/lkl/lib/virtio_blk.c	2026-12-29 16:20:51.377758300 +0100
+@@ -28,7 +28,7 @@
+ 	struct virtio_blk_req_trailer *t;
+ 	struct lkl_blk_req lkl_req;
+ 
+-	if (req->buf_count < 3) {
++	if (req->buf_count < 2) {
+ 		lkl_printf("virtio_blk: no status buf\n");
+ 		goto out;
+ 	}
+@@ -82,7 +82,8 @@
+ 
+ 	dev->dev.device_id = LKL_VIRTIO_ID_BLOCK;
+ 	dev->dev.vendor_id = 0;
+-	dev->dev.device_features = 0;
++	/* without this Linux takes the disk for one that has no cache, and never flushes it */
++	dev->dev.device_features = 1ULL << LKL_VIRTIO_BLK_F_FLUSH;
+ 	dev->dev.config_gen = 0;
+ 	dev->dev.config_data = &dev->config;
+ 	dev->dev.config_len = sizeof(dev->config);

@@ -1,0 +1,813 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Mounts a btrfs partition as a Windows drive, using Linux's own btrfs code.
+ *
+ * The Linux kernel runs inside this program as a library (LKL, https://github.com/lkl/linux) and WinFsp shows it as
+ * a drive. Based on LKL's lklfuse.c.
+ *
+ * WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp
+ */
+#define FUSE_USE_VERSION 28
+#include <windows.h>
+#include <winioctl.h>
+#include <ctype.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fuse/fuse.h>
+#include <lkl.h>
+#include <lkl_host.h>
+
+#define PATH_LEN 4096
+#define MAX_FDS 65536
+#define NO_HANDLE ((uint64_t)-1)
+
+static char base[32];			/* where Linux has the filesystem mounted */
+static size_t base_len;
+static volatile LONG fd_open[MAX_FDS];	/* so that all can be closed before unmounting */
+static struct fuse *the_fuse;
+static volatile LONG flushes;
+
+/* ---- errors: WinFsp wants the numbers that Microsoft's C library uses ---- */
+
+static int err_out(long long ret)
+{
+	if (ret >= 0)
+		return ret > INT_MAX ? INT_MAX : (int)ret;
+
+	switch (-ret) {
+	case LKL_EDEADLK: return -36;
+	case LKL_ENAMETOOLONG: return -38;
+	case LKL_ENOLCK: return -39;
+	case LKL_ENOSYS:
+	case LKL_EOPNOTSUPP: return -40;
+	case LKL_ENOTEMPTY: return -41;
+	case LKL_ELOOP: return -114;
+	case LKL_EILSEQ: return -42;
+	case LKL_EDQUOT: return -28;
+	case LKL_ESTALE: return -2;
+	case LKL_ETXTBSY: return -16;
+	case LKL_EUCLEAN: return -5;
+	}
+	/* 1 to 34 are the same in both, and WinFsp doesn't know anything else */
+	return ret >= -34 ? (int)ret : -5;
+}
+
+/* ---- names: Windows ignores case, Linux doesn't ---- */
+
+static bool same_name(const char *a, const char *b)
+{
+	wchar_t wa[256], wb[256];
+	int la, lb;
+
+	if (!strcmp(a, b))
+		return true;
+	la = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, a, -1, wa, 256);
+	lb = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, b, -1, wb, 256);
+
+	return la && la == lb && CompareStringOrdinal(wa, la, wb, lb, TRUE) == CSTR_EQUAL;
+}
+
+static int do_statx(int fd, const char *path, struct lkl_statx *sx)
+{
+	return lkl_sys_statx(fd, path, LKL_AT_SYMLINK_NOFOLLOW | (*path ? 0 : LKL_AT_EMPTY_PATH),
+			     LKL_STATX_BASIC_STATS | LKL_STATX_BTIME, sx);
+}
+
+/* Looks in the directory for a name that differs only in case, and copies it over the given one. */
+static bool find_name(const char *dir, char *name, size_t len)
+{
+	struct lkl_linux_dirent64 *de;
+	struct lkl_dir *d;
+	bool found = false;
+	int err;
+
+	d = lkl_opendir(dir, &err);
+	if (!d)
+		return false;
+	while (!found && (de = lkl_readdir(d))) {
+		if (same_name(de->d_name, name) && strlen(de->d_name) < len) {
+			strcpy(name, de->d_name);
+			found = true;
+		}
+	}
+	lkl_closedir(d);
+
+	return found;
+}
+
+/*
+ * Turns a path from Windows into the one Linux knows. An exact match always wins. Whatever doesn't exist is left as
+ * it is, below the real name of its folder.
+ */
+static int resolve(const char *path, char *out)
+{
+	struct lkl_statx sx;
+	char name[1024];
+	size_t len = base_len;
+
+	if (base_len + strlen(path) >= PATH_LEN)
+		return -LKL_ENAMETOOLONG;
+
+	strcpy(out, base);
+	strcat(out, path);
+	if (!strcmp(path, "/") || do_statx(LKL_AT_FDCWD, out, &sx) != -LKL_ENOENT)
+		return 0;
+
+	out[len] = 0;
+	while (*path) {
+		size_t n;
+
+		while (*path == '/')
+			path++;
+		n = strcspn(path, "/");
+		if (!n)
+			break;
+		if (n >= sizeof(name))
+			return -LKL_ENAMETOOLONG;
+		memcpy(name, path, n);
+		name[n] = 0;
+		path += n;
+
+		if (len + n + 2 >= PATH_LEN)
+			return -LKL_ENAMETOOLONG;
+		out[len] = '/';
+		strcpy(out + len + 1, name);
+		if (do_statx(LKL_AT_FDCWD, out, &sx) == -LKL_ENOENT) {
+			out[len] = 0;
+			if (!find_name(out, name, sizeof(name))) {
+				/* the rest doesn't exist */
+				if (len + 1 + strlen(name) + strlen(path) >= PATH_LEN)
+					return -LKL_ENAMETOOLONG;
+				sprintf(out + len, "/%s%s", name, path);
+				return 0;
+			}
+			if (len + strlen(name) + 2 >= PATH_LEN)
+				return -LKL_ENAMETOOLONG;
+			sprintf(out + len, "/%s", name);
+		}
+		len += strlen(out + len);
+	}
+
+	return 0;
+}
+
+#define RESOLVE(path, out)				\
+	char out[PATH_LEN];				\
+	do {						\
+		int err_ = resolve(path, out);		\
+		if (err_)				\
+			return err_out(err_);		\
+	} while (0)
+
+static int op_getpath(const char *path, char *buf, size_t size, struct fuse_file_info *fi)
+{
+	RESOLVE(path, p);
+	const char *rel = p + base_len;
+
+	if (!*rel)
+		rel = "/";
+	if (strlen(rel) >= size)
+		return err_out(-LKL_ENAMETOOLONG);
+	strcpy(buf, rel);
+
+	return 0;
+}
+
+/* ---- attributes ---- */
+
+static void fill_stat(const struct lkl_statx *sx, struct fuse_stat *st)
+{
+	memset(st, 0, sizeof(*st));
+	st->st_dev = sx->stx_dev_minor;
+	/* inode numbers are only unique within a subvolume, and each of those has its own device number */
+	st->st_ino = sx->stx_ino ^ ((uint64_t)sx->stx_dev_minor << 48);
+	st->st_mode = sx->stx_mode;
+	st->st_nlink = sx->stx_nlink > 0xffff ? 0xffff : sx->stx_nlink;
+	st->st_uid = sx->stx_uid;
+	st->st_gid = sx->stx_gid;
+	st->st_size = sx->stx_size;
+	st->st_blksize = sx->stx_blksize;
+	st->st_blocks = sx->stx_blocks;
+	st->st_atim.tv_sec = sx->stx_atime.tv_sec;
+	st->st_atim.tv_nsec = sx->stx_atime.tv_nsec;
+	st->st_mtim.tv_sec = sx->stx_mtime.tv_sec;
+	st->st_mtim.tv_nsec = sx->stx_mtime.tv_nsec;
+	st->st_ctim.tv_sec = sx->stx_ctime.tv_sec;
+	st->st_ctim.tv_nsec = sx->stx_ctime.tv_nsec;
+	if (sx->stx_mask & LKL_STATX_BTIME) {
+		st->st_birthtim.tv_sec = sx->stx_btime.tv_sec;
+		st->st_birthtim.tv_nsec = sx->stx_btime.tv_nsec;
+	} else {
+		st->st_birthtim = st->st_ctim;
+	}
+}
+
+static int op_getattr(const char *path, struct fuse_stat *st)
+{
+	struct lkl_statx sx;
+	int ret;
+	RESOLVE(path, p);
+
+	ret = do_statx(LKL_AT_FDCWD, p, &sx);
+	if (!ret)
+		fill_stat(&sx, st);
+
+	return err_out(ret);
+}
+
+static int op_fgetattr(const char *path, struct fuse_stat *st, struct fuse_file_info *fi)
+{
+	struct lkl_statx sx;
+	int ret;
+
+	if (fi->fh == NO_HANDLE)
+		return op_getattr(path, st);
+	ret = do_statx(fi->fh, "", &sx);
+	if (!ret)
+		fill_stat(&sx, st);
+
+	return err_out(ret);
+}
+
+static int op_utimens(const char *path, const struct fuse_timespec tv[2])
+{
+	struct __lkl__kernel_timespec ts[2] = {
+		{ .tv_sec = tv[0].tv_sec, .tv_nsec = tv[0].tv_nsec },
+		{ .tv_sec = tv[1].tv_sec, .tv_nsec = tv[1].tv_nsec },
+	};
+	RESOLVE(path, p);
+
+	return err_out(lkl_sys_utimensat(LKL_AT_FDCWD, p, ts, LKL_AT_SYMLINK_NOFOLLOW));
+}
+
+/*
+ * Windows permissions don't translate to Linux ones, and programs set them all the time, so accept it but leave the
+ * Linux permissions alone. There is no chown either, as the owner would be a number that means nothing to Linux.
+ */
+static int op_chmod(const char *path, fuse_mode_t mode)
+{
+	return 0;
+}
+
+static int op_statfs(const char *path, struct fuse_statvfs *st)
+{
+	struct lkl_statfs sf;
+	int ret = lkl_sys_statfs(base, &sf);
+
+	if (ret)
+		return err_out(ret);
+	memset(st, 0, sizeof(*st));
+	st->f_bsize = sf.f_bsize;
+	st->f_frsize = sf.f_frsize;
+	st->f_blocks = sf.f_blocks;
+	st->f_bfree = sf.f_bfree;
+	st->f_bavail = sf.f_bavail;
+	st->f_files = sf.f_files;
+	st->f_ffree = sf.f_ffree;
+	st->f_favail = sf.f_ffree;
+	st->f_namemax = 255;
+
+	return 0;
+}
+
+/* ---- files and folders ---- */
+
+/* A new file belongs to whoever owns the folder. This program is root, and would own everything otherwise. */
+static void give_to_parent_owner(const char *p)
+{
+	struct lkl_statx sx;
+	char dir[PATH_LEN];
+	char *slash;
+
+	strcpy(dir, p);
+	slash = strrchr(dir, '/');
+	*slash = 0;
+	if (!do_statx(LKL_AT_FDCWD, dir, &sx))
+		lkl_sys_fchownat(LKL_AT_FDCWD, p, sx.stx_uid, sx.stx_gid, LKL_AT_SYMLINK_NOFOLLOW);
+}
+
+static int keep_fd(int fd, struct fuse_file_info *fi)
+{
+	if (fd >= MAX_FDS) {
+		lkl_sys_close(fd);
+		return err_out(-LKL_EMFILE);
+	}
+	InterlockedExchange(&fd_open[fd], 1);
+	fi->fh = fd;
+
+	return 0;
+}
+
+static int op_create(const char *path, fuse_mode_t mode, struct fuse_file_info *fi)
+{
+	int fd;
+	RESOLVE(path, p);
+
+	fd = lkl_sys_open(p, LKL_O_RDWR | LKL_O_CREAT | LKL_O_EXCL | LKL_O_NOFOLLOW, 0644);
+	if (fd < 0)
+		return err_out(fd);
+	give_to_parent_owner(p);
+
+	return keep_fd(fd, fi);
+}
+
+static int op_open(const char *path, struct fuse_file_info *fi)
+{
+	struct lkl_statx sx;
+	int fd;
+	RESOLVE(path, p);
+
+	/* opening a pipe would wait for the other end, and devices belong to the Linux in here */
+	fd = do_statx(LKL_AT_FDCWD, p, &sx);
+	if (fd < 0)
+		return err_out(fd);
+	if ((sx.stx_mode & 0170000) != 0100000)
+		return err_out(-LKL_EACCES);
+
+	fd = lkl_sys_open(p, ((fi->flags & 3) ? LKL_O_RDWR : LKL_O_RDONLY) | LKL_O_NOFOLLOW, 0);
+	if (fd < 0)
+		return err_out(fd);
+
+	return keep_fd(fd, fi);
+}
+
+static int op_release(const char *path, struct fuse_file_info *fi)
+{
+	if (fi->fh == NO_HANDLE || !InterlockedExchange(&fd_open[fi->fh], 0))
+		return 0;
+
+	return err_out(lkl_sys_close(fi->fh));
+}
+
+static int op_read(const char *path, char *buf, size_t size, fuse_off_t off, struct fuse_file_info *fi)
+{
+	size_t done = 0;
+
+	while (done < size) {
+		long long ret = lkl_sys_pread64(fi->fh, buf + done, size - done, off + done);
+
+		if (ret < 0)
+			return err_out(ret);
+		if (!ret)
+			break;
+		done += ret;
+	}
+
+	return done;
+}
+
+static int op_write(const char *path, const char *buf, size_t size, fuse_off_t off, struct fuse_file_info *fi)
+{
+	size_t done = 0;
+
+	while (done < size) {
+		long long ret = lkl_sys_pwrite64(fi->fh, buf + done, size - done, off + done);
+
+		if (ret < 0)
+			return err_out(ret);	/* a partly failed write counts as failed */
+		if (!ret)
+			return err_out(-LKL_EIO);
+		done += ret;
+	}
+
+	return done;
+}
+
+static int op_fsync(const char *path, int datasync, struct fuse_file_info *fi)
+{
+	if (fi->fh == NO_HANDLE)
+		return 0;
+
+	return err_out(datasync ? lkl_sys_fdatasync(fi->fh) : lkl_sys_fsync(fi->fh));
+}
+
+static int op_truncate(const char *path, fuse_off_t size)
+{
+	RESOLVE(path, p);
+
+	return err_out(lkl_sys_truncate(p, size));
+}
+
+static int op_ftruncate(const char *path, fuse_off_t size, struct fuse_file_info *fi)
+{
+	int ret = -LKL_EINVAL;
+
+	if (fi->fh != NO_HANDLE)
+		ret = lkl_sys_ftruncate(fi->fh, size);
+	/* Windows can replace a file through a handle that only reads, and Linux can't */
+	if (ret == -LKL_EINVAL || ret == -LKL_EBADF)
+		return op_truncate(path, size);
+
+	return err_out(ret);
+}
+
+static int op_mkdir(const char *path, fuse_mode_t mode)
+{
+	int ret;
+	RESOLVE(path, p);
+
+	ret = lkl_sys_mkdir(p, 0755);
+	if (!ret)
+		give_to_parent_owner(p);
+
+	return err_out(ret);
+}
+
+static int op_unlink(const char *path)
+{
+	RESOLVE(path, p);
+
+	return err_out(lkl_sys_unlink(p));
+}
+
+static int op_rmdir(const char *path)
+{
+	RESOLVE(path, p);
+
+	return err_out(lkl_sys_rmdir(p));
+}
+
+static int op_rename(const char *from, const char *to)
+{
+	RESOLVE(from, a);
+	RESOLVE(to, b);
+
+	/* only the case changes, so use the new name as it was given */
+	if (!strcmp(a, b)) {
+		char *last = strrchr(b, '/') + 1;
+		const char *given = strrchr(to, '/') + 1;
+
+		if (last - b + strlen(given) >= PATH_LEN)
+			return err_out(-LKL_ENAMETOOLONG);
+		strcpy(last, given);
+	}
+
+	return err_out(lkl_sys_renameat2(LKL_AT_FDCWD, a, LKL_AT_FDCWD, b, 0));
+}
+
+static int op_symlink(const char *target, const char *path)
+{
+	int ret;
+	RESOLVE(path, p);
+
+	ret = lkl_sys_symlink(target, p);
+	if (!ret)
+		give_to_parent_owner(p);
+
+	return err_out(ret);
+}
+
+static int op_readlink(const char *path, char *buf, size_t size)
+{
+	long long ret;
+	RESOLVE(path, p);
+
+	ret = lkl_sys_readlink(p, buf, size - 1);
+	if (ret < 0)
+		return err_out(ret);
+	buf[ret] = 0;
+
+	return 0;
+}
+
+static int op_readdir(const char *path, void *buf, fuse_fill_dir_t fill, fuse_off_t off, struct fuse_file_info *fi)
+{
+	struct lkl_linux_dirent64 *de;
+	struct lkl_dir *dir;
+	int err = 0;
+	RESOLVE(path, p);
+
+	dir = lkl_opendir(p, &err);
+	if (!dir)
+		return err_out(err);
+
+	while ((de = lkl_readdir(dir))) {
+		struct fuse_stat st;
+		struct lkl_statx sx;
+		bool dotdot = !strcmp(de->d_name, "..");
+		bool ok = !dotdot && !do_statx(lkl_dirfd(dir), de->d_name, &sx);
+
+		if (ok)
+			fill_stat(&sx, &st);
+		if (fill(buf, de->d_name, ok ? &st : NULL, 0)) {
+			lkl_closedir(dir);
+			return err_out(-LKL_ENOMEM);
+		}
+	}
+	err = lkl_errdir(dir);
+	lkl_closedir(dir);
+
+	return err_out(err);
+}
+
+static void *op_init(struct fuse_conn_info *conn)
+{
+	conn->want |= conn->capable & (FSP_FUSE_CAP_READDIR_PLUS | FSP_FUSE_CAP_CASE_INSENSITIVE);
+
+	return NULL;
+}
+
+static const struct fuse_operations ops = {
+	.init = op_init,
+	.getattr = op_getattr,
+	.fgetattr = op_fgetattr,
+	.getpath = op_getpath,
+	.utimens = op_utimens,
+	.chmod = op_chmod,
+	.statfs = op_statfs,
+	.create = op_create,
+	.open = op_open,
+	.release = op_release,
+	.read = op_read,
+	.write = op_write,
+	.fsync = op_fsync,
+	.truncate = op_truncate,
+	.ftruncate = op_ftruncate,
+	.mkdir = op_mkdir,
+	.unlink = op_unlink,
+	.rmdir = op_rmdir,
+	.rename = op_rename,
+	.symlink = op_symlink,
+	.readlink = op_readlink,
+	.readdir = op_readdir,
+};
+
+/* ---- the disk ---- */
+
+static bool ioctl(HANDLE h, DWORD code, void *out, DWORD size)
+{
+	DWORD n;
+
+	return DeviceIoControl(h, code, NULL, 0, out, size, &n, NULL);
+}
+
+static int disk_capacity(struct lkl_disk disk, unsigned long long *res)
+{
+	GET_LENGTH_INFORMATION len;
+	LARGE_INTEGER size;
+
+	if (ioctl(disk.handle, IOCTL_DISK_GET_LENGTH_INFO, &len, sizeof(len)))
+		*res = len.Length.QuadPart;
+	else if (GetFileSizeEx(disk.handle, &size))
+		*res = size.QuadPart;
+	else
+		return -1;
+
+	return 0;
+}
+
+static int disk_request(struct lkl_disk disk, struct lkl_blk_req *req)
+{
+	unsigned long long offset = req->sector * 512;
+	int i;
+
+	switch (req->type) {
+	case LKL_DEV_BLK_TYPE_READ:
+	case LKL_DEV_BLK_TYPE_WRITE:
+		for (i = 0; i < req->count; i++) {
+			OVERLAPPED ov = { .Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32) };
+			struct iovec *b = &req->buf[i];
+			DWORD n = 0;
+			BOOL ok = req->type == LKL_DEV_BLK_TYPE_READ ?
+				ReadFile(disk.handle, b->iov_base, b->iov_len, &n, &ov) :
+				WriteFile(disk.handle, b->iov_base, b->iov_len, &n, &ov);
+
+			if (!ok || n != b->iov_len) {
+				fprintf(stderr, "disk %s failed at %llu: error %lu, %lu of %lu bytes\n",
+					req->type == LKL_DEV_BLK_TYPE_READ ? "read" : "write", offset,
+					ok ? 0 : GetLastError(), n, (unsigned long)b->iov_len);
+				return LKL_DEV_BLK_STATUS_IOERR;
+			}
+			offset += n;
+		}
+		return LKL_DEV_BLK_STATUS_OK;
+	case LKL_DEV_BLK_TYPE_FLUSH:
+	case LKL_DEV_BLK_TYPE_FLUSH_OUT:
+		if (!FlushFileBuffers(disk.handle)) {
+			fprintf(stderr, "disk flush failed: error %lu\n", GetLastError());
+			return LKL_DEV_BLK_STATUS_IOERR;
+		}
+		InterlockedIncrement(&flushes);
+		return LKL_DEV_BLK_STATUS_OK;
+	}
+
+	return LKL_DEV_BLK_STATUS_UNSUP;
+}
+
+static struct lkl_dev_blk_ops disk_ops = { .get_capacity = disk_capacity, .request = disk_request };
+
+static HANDLE open_disk(const char *path, bool ro)
+{
+	bool device = !strncmp(path, "\\\\.\\", 4) || !strncmp(path, "\\\\?\\", 4);
+	/* nobody else may write to it. A partition has to be shared to open it at all, but is locked below. */
+	HANDLE h = CreateFileA(path, GENERIC_READ | (ro ? 0 : GENERIC_WRITE),
+			       FILE_SHARE_READ | (device ? FILE_SHARE_WRITE : 0), NULL, OPEN_EXISTING, 0, NULL);
+
+	if (h == INVALID_HANDLE_VALUE) {
+		fprintf(stderr, "can't open %s: error %lu\n", path, GetLastError());
+		return h;
+	}
+	if (!device)
+		return h;
+
+	/* fails if anything else is using the partition, such as another btrfs driver */
+	if (!ioctl(h, FSCTL_LOCK_VOLUME, NULL, 0)) {
+		fprintf(stderr, "can't lock %s, so something else is using it: error %lu\n", path, GetLastError());
+		CloseHandle(h);
+		return INVALID_HANDLE_VALUE;
+	}
+	ioctl(h, FSCTL_DISMOUNT_VOLUME, NULL, 0);
+	ioctl(h, FSCTL_ALLOW_EXTENDED_DASD_IO, NULL, 0);
+
+	return h;
+}
+
+/* ---- starting and stopping ---- */
+
+static void event_name(char *out, size_t size, const char *drive)
+{
+	snprintf(out, size, "Global\\linuxbtrfs-stop-%c", toupper((unsigned char)drive[0]));
+}
+
+static DWORD WINAPI wait_for_stop(void *event)
+{
+	WaitForSingleObject(event, INFINITE);
+	printf("asked to stop\n");
+	fuse_exit(the_fuse);
+
+	return 0;
+}
+
+static int start_linux(int mem, int disk_id, bool ro, const char *opts)
+{
+	struct lkl_rlimit64 files = { MAX_FDS, MAX_FDS };
+	struct __lkl__kernel_timespec ts;
+	ULARGE_INTEGER now;
+	FILETIME ft;
+	long long ret;
+
+	ret = lkl_start_kernel("mem=%dM loglevel=5", mem);
+	if (ret) {
+		fprintf(stderr, "can't start Linux: %s\n", lkl_strerror(ret));
+		return -1;
+	}
+
+	GetSystemTimePreciseAsFileTime(&ft);
+	now.LowPart = ft.dwLowDateTime;
+	now.HighPart = ft.dwHighDateTime;
+	now.QuadPart -= 116444736000000000ULL;	/* 1601 to 1970 */
+	ts.tv_sec = now.QuadPart / 10000000;
+	ts.tv_nsec = now.QuadPart % 10000000 * 100;
+	ret = lkl_sys_clock_settime(LKL_CLOCK_REALTIME, &ts);
+	if (ret)
+		fprintf(stderr, "can't set the clock: %s\n", lkl_strerror(ret));
+
+	ret = lkl_sys_prlimit64(0, LKL_RLIMIT_NOFILE, &files, NULL);
+	if (ret)
+		fprintf(stderr, "can't raise the limit of open files: %s\n", lkl_strerror(ret));
+
+	ret = lkl_mount_dev(disk_id, 0, "btrfs", LKL_MS_NOATIME | (ro ? LKL_MS_RDONLY : 0), opts, base, sizeof(base));
+	if (ret) {
+		fprintf(stderr, "can't mount the disk: %s\n", lkl_strerror(ret));
+		lkl_sys_halt();
+		return -1;
+	}
+	base_len = strlen(base);
+
+	return 0;
+}
+
+static int stop_linux(int disk_id)
+{
+	long long ret;
+	int left = 0;
+
+	for (int i = 0; i < MAX_FDS; i++) {
+		if (InterlockedExchange(&fd_open[i], 0)) {
+			lkl_sys_close(i);
+			left++;
+		}
+	}
+	if (left)
+		printf("closed %d files that were still open\n", left);
+
+	lkl_sys_sync();
+	ret = lkl_umount_dev(disk_id, 0, 0, 30000);
+	if (ret)
+		fprintf(stderr, "can't unmount: %s\n", lkl_strerror(ret));
+	lkl_sys_halt();
+
+	return ret ? -1 : 0;
+}
+
+static int usage(void)
+{
+	fprintf(stderr,
+		"usage: linuxbtrfs [options] <partition or image> <drive letter:>\n"
+		"       linuxbtrfs --stop <drive letter:>\n"
+		"  --ro        read-only\n"
+		"  --mem=N     memory for Linux in MB (default 512)\n"
+		"  --opts=X    btrfs mount options, such as compress=zstd\n"
+		"  --test      mount and unmount again, without making a drive\n");
+	return 2;
+}
+
+int main(int argc, char **argv)
+{
+	const char *path = NULL, *drive = NULL, *opts = "";
+	bool ro = false, test = false, stop = false;
+	int mem = 512, disk_id, ret = 1;
+	struct lkl_disk disk = { .ops = &disk_ops };
+	HANDLE event = NULL;
+	char name[64];
+
+	setvbuf(stdout, NULL, _IONBF, 0);
+	setvbuf(stderr, NULL, _IONBF, 0);
+
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--ro")) ro = true;
+		else if (!strcmp(argv[i], "--test")) test = true;
+		else if (!strcmp(argv[i], "--stop")) stop = true;
+		else if (!strncmp(argv[i], "--mem=", 6)) mem = atoi(argv[i] + 6);
+		else if (!strncmp(argv[i], "--opts=", 7)) opts = argv[i] + 7;
+		else if (argv[i][0] == '-') return usage();
+		else if (!path && !stop) path = argv[i];
+		else if (!drive) drive = argv[i];
+		else return usage();
+	}
+	if (stop ? !drive : (!path || (!drive && !test)))
+		return usage();
+
+	if (!test) {
+		event_name(name, sizeof(name), drive);
+		event = stop ? OpenEventA(EVENT_MODIFY_STATE, FALSE, name) : CreateEventA(NULL, TRUE, FALSE, name);
+		if (!event || (!stop && GetLastError() == ERROR_ALREADY_EXISTS)) {
+			fprintf(stderr, stop ? "%s isn't mounted\n" : "%s is already mounted\n", drive);
+			return 1;
+		}
+		if (stop)
+			return SetEvent(event) ? 0 : 1;
+	}
+
+	printf("linuxbtrfs. Uses WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, "
+	       "https://github.com/winfsp/winfsp\n");
+
+	disk.handle = open_disk(path, ro);
+	if (disk.handle == INVALID_HANDLE_VALUE)
+		return 1;
+
+	ret = lkl_init(&lkl_host_ops);
+	if (ret < 0) {
+		fprintf(stderr, "can't set up LKL: %s\n", lkl_strerror(ret));
+		return 1;
+	}
+	disk_id = lkl_disk_add(&disk);
+	if (disk_id < 0) {
+		fprintf(stderr, "can't add the disk: %s\n", lkl_strerror(disk_id));
+		return 1;
+	}
+	if (start_linux(mem, disk_id, ro, opts))
+		return 1;
+	printf("Linux has mounted it\n");
+
+	ret = 0;
+	if (!test) {
+		struct fuse_args args = FUSE_ARGS_INIT(0, NULL);
+		struct fuse_chan *ch;
+
+		fuse_opt_add_arg(&args, "linuxbtrfs");
+		/* whoever starts this may do anything with the files, as with a USB stick */
+		fuse_opt_add_arg(&args, "-ouid=-1,gid=-1,umask=000,rellinks,dothidden");
+		fuse_opt_add_arg(&args, "-oExactFileSystemName=btrfs,SectorSize=512,SectorsPerAllocationUnit=8");
+		ch = fuse_mount(drive, &args);
+		the_fuse = ch ? fuse_new(ch, &args, &ops, sizeof(ops), NULL) : NULL;
+		if (!the_fuse) {
+			fprintf(stderr, "can't make the drive %s\n", drive);
+			ret = 1;
+		} else {
+			CloseHandle(CreateThread(NULL, 0, wait_for_stop, event, 0, NULL));
+			printf("starting drive %s\n", drive);
+			if (fuse_loop_mt(the_fuse)) {
+				fprintf(stderr, "WinFsp stopped with an error\n");
+				ret = 1;
+			}
+			fuse_unmount(drive, ch);
+		}
+	}
+
+	if (stop_linux(disk_id))
+		ret = 1;
+	if (!FlushFileBuffers(disk.handle) && !ro) {
+		fprintf(stderr, "the last flush failed: error %lu\n", GetLastError());
+		ret = 1;
+	}
+	CloseHandle(disk.handle);
+	printf("disk flushes: %ld\n", flushes);
+	printf("%s\n", ret ? "stopped with errors" : "unmounted cleanly");
+
+	return ret;
+}
