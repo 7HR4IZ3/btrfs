@@ -1,0 +1,20 @@
+LKL frees string constants on Windows, as is_kernel_rodata() never recognises them.
+https://github.com/lkl/linux/issues/657
+
+--- a/mm/util.c	2026-12-29 18:38:54.415819100 +0100
++++ b/mm/util.c	2026-12-29 18:38:54.586943400 +0100
+@@ -42,7 +42,13 @@
+  */
+ void kfree_const(const void *x)
+ {
+-	if (!is_kernel_rodata((unsigned long)x))
++	unsigned long addr = (unsigned long)x;
++
++	/*
++	 * The bounds of .rodata are wrong in LKL for Windows, so constants
++	 * have to be told apart by not being in the memory of the kernel.
++	 */
++	if (!is_kernel_rodata(addr) && addr >= memory_start && addr < memory_end)
+ 		kfree(x);
+ }
+ EXPORT_SYMBOL(kfree_const);

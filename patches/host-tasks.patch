@@ -1,0 +1,18 @@
+umount() and close() returned before they were done. The change is the one suggested in
+https://github.com/lkl/linux/issues/657 for https://github.com/lkl/linux/issues/658
+
+--- a/arch/lkl/kernel/syscalls.c	2026-12-29 18:38:54.467859800 +0100
++++ b/arch/lkl/kernel/syscalls.c	2026-12-29 18:38:54.588134100 +0100
+@@ -69,7 +69,11 @@
+ 	if (new_tg_leader)
+ 		flags &= ~CLONE_THREAD;
+ 
+-	pid = kernel_thread(host_task_stub, NULL, NULL, flags);
++	/*
++	 * Not a kernel thread: those leave the end of close() and umount() to
++	 * a worker, so that they return before it's done.
++	 */
++	pid = user_mode_thread(host_task_stub, NULL, flags);
+ 	if (pid < 0)
+ 		return pid;
+ 
