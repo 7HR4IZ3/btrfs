@@ -1,5 +1,5 @@
---- a/tools/lkl/lib/virtio_blk.c	2026-12-29 16:20:51.283706500 +0100
-+++ b/tools/lkl/lib/virtio_blk.c	2026-12-29 16:20:51.377758300 +0100
+--- a/tools/lkl/lib/virtio_blk.c
++++ b/tools/lkl/lib/virtio_blk.c
 @@ -28,7 +28,7 @@
  	struct virtio_blk_req_trailer *t;
  	struct lkl_blk_req lkl_req;
@@ -14,8 +14,17 @@
  	dev->dev.device_id = LKL_VIRTIO_ID_BLOCK;
  	dev->dev.vendor_id = 0;
 -	dev->dev.device_features = 0;
-+	/* without this Linux takes the disk for one that has no cache, and never flushes it */
-+	dev->dev.device_features = 1ULL << LKL_VIRTIO_BLK_F_FLUSH;
++	/* without the first, Linux takes the disk for one that has no cache, and never flushes it */
++	dev->dev.device_features = 1ULL << LKL_VIRTIO_BLK_F_FLUSH | 1ULL << LKL_VIRTIO_BLK_F_SEG_MAX;
  	dev->dev.config_gen = 0;
  	dev->dev.config_data = &dev->config;
  	dev->dev.config_len = sizeof(dev->config);
+@@ -99,6 +100,8 @@
+ 		goto out_free;
+ 	}
+ 	dev->config.capacity = htole64(capacity / 512);
++	/* or each request is for one piece of memory. The header and the status take two buffers. */
++	dev->config.seg_max = htole32(VIRTIO_REQ_MAX_BUFS - 2);
+ 
+ 	ret = virtio_dev_setup(&dev->dev, 1, 32);
+ 	if (ret)

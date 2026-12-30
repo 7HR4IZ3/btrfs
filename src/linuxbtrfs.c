@@ -120,10 +120,99 @@ static bool same_name(const char *a, const char *b)
 	return la && la == lb && CompareStringOrdinal(wa, la, wb, lb, TRUE) == CSTR_EQUAL;
 }
 
+/* The mode is 0 afterwards if it didn't work. */
 static int do_statx(int fd, const char *path, struct lkl_statx *sx)
 {
+	sx->stx_mode = 0;
+
 	return lkl_sys_statx(fd, path, LKL_AT_SYMLINK_NOFOLLOW | (*path ? 0 : LKL_AT_EMPTY_PATH),
 			     LKL_STATX_BASIC_STATS | LKL_STATX_BTIME, sx);
+}
+
+/*
+ * Remembers what recently used folders are really called, and their attributes. For every file that is opened, WinFsp
+ * asks about each folder above it, several times. Nothing but this program changes the disk, so whatever changes a
+ * folder, or what a path leads to, calls forget_known after that. Only real folders are kept, not symbolic links.
+ */
+struct known {
+	struct lkl_statx sx;
+	size_t len;
+	char text[];		/* the path from Windows, and then the one for Linux */
+};
+
+#define MAX_KNOWN 1024		/* a power of 2 */
+
+static SRWLOCK known_lock = SRWLOCK_INIT;
+static struct { uint64_t ino; uint32_t dev; struct known *k; } known[MAX_KNOWN];
+static volatile LONG64 known_changes;	/* so that an answer from before a change isn't kept after it */
+static volatile LONG64 known_used, known_checked, known_wrong;
+static int check_every;			/* for tests: compare every Nth answer with what Linux says */
+
+static uint32_t known_slot(const char *path, size_t len)
+{
+	uint32_t h = 2166136261u;
+
+	for (size_t i = 0; i < len; i++)
+		h = (h ^ (unsigned char)path[i]) * 16777619u;
+
+	return (h ^ (h >> 15)) & (MAX_KNOWN - 1);
+}
+
+static bool find_known(const char *path, size_t len, char *out, struct lkl_statx *sx)
+{
+	uint32_t slot = known_slot(path, len);
+	const struct known *k;
+	bool found;
+
+	AcquireSRWLockShared(&known_lock);
+	k = known[slot].k;
+	found = k && k->len == len && !memcmp(k->text, path, len);
+	if (found) {
+		strcpy(out, k->text + len + 1);
+		*sx = k->sx;
+	}
+	ReleaseSRWLockShared(&known_lock);
+
+	return found;
+}
+
+/* The changes are what known_changes was before asking Linux. */
+static void remember(const char *path, const char *real, const struct lkl_statx *sx, LONG64 changes)
+{
+	size_t len = strlen(path);
+	uint32_t slot = known_slot(path, len);
+	struct known *k = malloc(sizeof(*k) + len + strlen(real) + 2), *old = k;
+
+	if (!k)
+		return;
+	k->sx = *sx;
+	k->len = len;
+	strcpy(k->text, path);
+	strcpy(k->text + len + 1, real);
+
+	AcquireSRWLockExclusive(&known_lock);
+	if (known_changes == changes) {
+		old = known[slot].k;
+		known[slot].k = k;
+		known[slot].ino = sx->stx_ino;
+		known[slot].dev = sx->stx_dev_minor;
+	}
+	ReleaseSRWLockExclusive(&known_lock);
+	free(old);
+}
+
+/* Forgets one folder, or everything if that's NULL. */
+static void forget_known(const struct lkl_statx *sx)
+{
+	AcquireSRWLockExclusive(&known_lock);
+	known_changes++;
+	for (int i = 0; i < MAX_KNOWN; i++) {
+		if (known[i].k && (!sx || (known[i].ino == sx->stx_ino && known[i].dev == sx->stx_dev_minor))) {
+			free(known[i].k);
+			known[i].k = NULL;
+		}
+	}
+	ReleaseSRWLockExclusive(&known_lock);
 }
 
 /*
@@ -339,6 +428,7 @@ static void name_changed(const char *p, bool added)
 	*slash = 0;
 	sx.stx_ino = 0;
 	f = known_folder(dir, &sx, NULL);
+	forget_known(sx.stx_ino ? &sx : NULL);	/* its times and size are different now */
 	if (!f) {
 		/* can't tell which folder it was, so nothing can be trusted */
 		if (!sx.stx_ino)
@@ -364,22 +454,39 @@ static void name_changed(const char *p, bool added)
 
 /*
  * Turns a path from Windows into the one Linux knows. An exact match always wins. Whatever doesn't exist is left as
- * it is, below the real name of its folder.
+ * it is, below the real name of its folder. Also tells what is there, but the mode is 0 if that isn't known: then
+ * there is nothing, or Linux has to be asked again.
  */
-static int resolve(const char *path, char *out)
+static int look_up(const char *path, char *out, struct lkl_statx *sx, bool use_known)
 {
-	struct lkl_statx sx;
+	const char *last = strrchr(path, '/');
 	char name[1024];
 	size_t len = base_len;
-	bool found;
+	bool found, missing = false;
 	int err;
 
+	sx->stx_mode = 0;
 	if (base_len + strlen(path) >= PATH_LEN)
 		return -LKL_ENAMETOOLONG;
+	if (use_known && find_known(path, strlen(path), out, sx))
+		return 0;
 
-	strcpy(out, base);
-	strcat(out, path);
-	if (!strcmp(path, "/") || do_statx(LKL_AT_FDCWD, out, &sx) != -LKL_ENOENT)
+	if (use_known && last && last[1] && (last == path || last[-1] != '/') &&
+	    find_known(path, last == path ? 1 : last - path, out, sx)) {
+		/* its folder is known, so start there */
+		sx->stx_mode = 0;
+		len = strlen(out);
+		if (len + strlen(last) >= PATH_LEN)
+			return -LKL_ENAMETOOLONG;
+		strcpy(out + len, last);
+		path = last;
+		missing = true;
+	} else {
+		strcpy(out, base);
+		if (strcmp(path, "/"))
+			strcat(out, path);
+	}
+	if (do_statx(LKL_AT_FDCWD, out, sx) != -LKL_ENOENT)
 		return 0;
 
 	out[len] = 0;
@@ -401,7 +508,8 @@ static int resolve(const char *path, char *out)
 			return -LKL_ENAMETOOLONG;
 		out[len] = '/';
 		strcpy(out + len + 1, name);
-		if (do_statx(LKL_AT_FDCWD, out, &sx) == -LKL_ENOENT) {
+		if (missing || do_statx(LKL_AT_FDCWD, out, sx) == -LKL_ENOENT) {
+			missing = false;	/* that was only about the first one */
 			out[len] = 0;
 			err = find_name(out, name, sizeof(name), &found);
 			if (err)
@@ -423,10 +531,12 @@ static int resolve(const char *path, char *out)
 	return 0;
 }
 
+/* Also makes out_sx, which says what is there. */
 #define RESOLVE(path, out)				\
+	struct lkl_statx out##_sx;			\
 	char out[PATH_LEN];				\
 	do {						\
-		int err_ = resolve(path, out);		\
+		int err_ = look_up(path, out, &out##_sx, true);	\
 		if (err_)				\
 			return err_out(err_);		\
 	} while (0)
@@ -474,17 +584,64 @@ static void fill_stat(const struct lkl_statx *sx, struct fuse_stat *st)
 	}
 }
 
+#define IS_FOLDER(sx) (((sx)->stx_mode & 0170000) == 0040000)
+#define IS_FILE(sx) (((sx)->stx_mode & 0170000) == 0100000)
+
+static bool same_time(const struct lkl_statx_timestamp *a, const struct lkl_statx_timestamp *b)
+{
+	return a->tv_sec == b->tv_sec && a->tv_nsec == b->tv_nsec;
+}
+
+static bool same_folder(const struct lkl_statx *a, const struct lkl_statx *b)
+{
+	return a->stx_mode == b->stx_mode && a->stx_ino == b->stx_ino && a->stx_dev_minor == b->stx_dev_minor &&
+		a->stx_uid == b->stx_uid && a->stx_gid == b->stx_gid && a->stx_size == b->stx_size &&
+		same_time(&a->stx_mtime, &b->stx_mtime) && same_time(&a->stx_ctime, &b->stx_ctime);
+}
+
+/* For tests: compares what was remembered with what Linux says. */
+static void check_known(const char *path, const char *real, const struct lkl_statx *sx)
+{
+	struct lkl_statx now;
+	char p[PATH_LEN];
+	int err = look_up(path, p, &now, false);
+
+	InterlockedIncrement64(&known_checked);
+	if (!err && !strcmp(p, real) && same_folder(&now, sx))
+		return;
+	/* it can be changing right now, but then it's forgotten very soon */
+	Sleep(1000);
+	if (!find_known(path, strlen(path), p, &now) || strcmp(p, real) || !same_folder(&now, sx))
+		return;
+	if (InterlockedIncrement64(&known_wrong) <= 10)
+		fprintf(stderr, "wrong: remembered %s as %s, which isn't true any more\n", path, real);
+}
+
 static int op_getattr(const char *path, struct fuse_stat *st)
 {
+	LONG64 changes = known_changes, n;
 	struct lkl_statx sx;
+	char p[PATH_LEN];
 	int ret;
-	RESOLVE(path, p);
 
-	ret = do_statx(LKL_AT_FDCWD, p, &sx);
-	if (!ret)
+	if (find_known(path, strlen(path), p, &sx)) {
+		n = InterlockedIncrement64(&known_used);
+		if (check_every && n % check_every == 0)
+			check_known(path, p, &sx);
 		fill_stat(&sx, st);
+		return 0;
+	}
 
-	return err_out(ret);
+	ret = look_up(path, p, &sx, true);
+	if (!ret && !sx.stx_mode)
+		ret = do_statx(LKL_AT_FDCWD, p, &sx);
+	if (ret)
+		return err_out(ret);
+	if (IS_FOLDER(&sx))
+		remember(path, p, &sx, changes);
+	fill_stat(&sx, st);
+
+	return 0;
 }
 
 static int use_fd(uint64_t fh);
@@ -514,9 +671,14 @@ static int op_utimens(const char *path, const struct fuse_timespec tv[2])
 		{ .tv_sec = tv[0].tv_sec, .tv_nsec = tv[0].tv_nsec },
 		{ .tv_sec = tv[1].tv_sec, .tv_nsec = tv[1].tv_nsec },
 	};
+	int ret;
 	RESOLVE(path, p);
 
-	return err_out(lkl_sys_utimensat(LKL_AT_FDCWD, p, ts, LKL_AT_SYMLINK_NOFOLLOW));
+	ret = lkl_sys_utimensat(LKL_AT_FDCWD, p, ts, LKL_AT_SYMLINK_NOFOLLOW);
+	if (!IS_FILE(&p_sx))
+		forget_known(NULL);
+
+	return err_out(ret);
 }
 
 /*
@@ -742,15 +904,14 @@ static int op_create(const char *path, fuse_mode_t mode, struct fuse_file_info *
 
 static int op_open(const char *path, struct fuse_file_info *fi)
 {
-	struct lkl_statx sx;
 	int fd;
 	RESOLVE(path, p);
 
 	/* opening a pipe would wait for the other end, and devices belong to the Linux in here */
-	fd = do_statx(LKL_AT_FDCWD, p, &sx);
+	fd = p_sx.stx_mode ? 0 : do_statx(LKL_AT_FDCWD, p, &p_sx);
 	if (fd < 0)
 		return err_out(fd);
-	if ((sx.stx_mode & 0170000) != 0100000)
+	if (!IS_FILE(&p_sx))
 		return err_out(-LKL_EACCES);
 
 	fd = lkl_sys_open(p, ((fi->flags & 3) ? LKL_O_RDWR : LKL_O_RDONLY) | LKL_O_NOFOLLOW, 0);
@@ -853,21 +1014,28 @@ static int op_mkdir(const char *path, fuse_mode_t mode)
 	if (!ret)
 		name_changed(p, true);
 	ReleaseSRWLockExclusive(&names_lock);
-	if (!ret)
+	if (!ret) {
 		give_to_parent_owner(p);
+		forget_known(NULL);	/* someone may have asked before it had its owner */
+	}
 
 	return err_out(ret);
 }
 
 static int op_unlink(const char *path)
 {
+	struct lkl_statx sx;
 	int ret;
 	RESOLVE(path, p);
 
 	AcquireSRWLockExclusive(&names_lock);
+	do_statx(LKL_AT_FDCWD, p, &sx);
 	ret = lkl_sys_unlink(p);
-	if (!ret)
+	if (!ret) {
 		name_changed(p, false);
+		if (!IS_FILE(&sx))
+			forget_known(NULL);	/* paths can go through a symbolic link */
+	}
 	ReleaseSRWLockExclusive(&names_lock);
 
 	return err_out(ret);
@@ -887,6 +1055,7 @@ static int op_rmdir(const char *path)
 		if (f)
 			forget_folder(f);
 		name_changed(p, false);
+		forget_known(NULL);
 	}
 	ReleaseSRWLockExclusive(&names_lock);
 
@@ -895,6 +1064,7 @@ static int op_rmdir(const char *path)
 
 static int op_rename(const char *from, const char *to)
 {
+	struct lkl_statx sa, sb;
 	int ret;
 	RESOLVE(from, a);
 	RESOLVE(to, b);
@@ -910,11 +1080,16 @@ static int op_rename(const char *from, const char *to)
 	}
 
 	AcquireSRWLockExclusive(&names_lock);
+	do_statx(LKL_AT_FDCWD, a, &sa);
+	do_statx(LKL_AT_FDCWD, b, &sb);
 	ret = lkl_sys_renameat2(LKL_AT_FDCWD, a, LKL_AT_FDCWD, b, 0);
 	if (!ret && strcmp(a, b)) {
 		name_changed(a, false);
 		name_changed(b, true);
 	}
+	/* no path leads through a file, but anything else can be part of one */
+	if (!IS_FILE(&sa) || (sb.stx_mode && !IS_FILE(&sb)))
+		forget_known(NULL);
 	ReleaseSRWLockExclusive(&names_lock);
 
 	return err_out(ret);
@@ -1084,31 +1259,67 @@ static bool record_event(uint32_t type, uint64_t offset, const void *data, uint3
 		 (!len || (WriteFile(record, data, len, &n, NULL) && n == len)));
 }
 
+static bool transfer(HANDLE h, bool write, unsigned long long offset, void *data, DWORD len)
+{
+	OVERLAPPED ov = { .Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32) };
+	DWORD n = 0;
+	BOOL ok = write ? WriteFile(h, data, len, &n, &ov) : ReadFile(h, data, len, &n, &ov);
+
+	if (ok && n == len)
+		return true;
+	fprintf(stderr, "disk %s failed at %llu: error %lu, %lu of %lu bytes\n", write ? "write" : "read", offset,
+		ok ? 0 : GetLastError(), n, len);
+
+	return false;
+}
+
+/*
+ * What Linux wants at once is next to each other on the disk, but not in memory. Windows takes long for each request,
+ * however small, so make it one.
+ */
+static char joined[1 << 20] __attribute__((aligned(4096)));
+static SRWLOCK joined_lock = SRWLOCK_INIT;
+
+static bool transfer_joined(HANDLE h, bool write, unsigned long long offset, struct lkl_blk_req *req, size_t total)
+{
+	char *at = joined;
+	bool ok;
+
+	AcquireSRWLockExclusive(&joined_lock);
+	for (int i = 0; write && i < req->count; at += req->buf[i++].iov_len)
+		memcpy(at, req->buf[i].iov_base, req->buf[i].iov_len);
+	ok = transfer(h, write, offset, joined, total);
+	for (int i = 0; ok && !write && i < req->count; at += req->buf[i++].iov_len)
+		memcpy(req->buf[i].iov_base, at, req->buf[i].iov_len);
+	ReleaseSRWLockExclusive(&joined_lock);
+
+	return ok;
+}
+
 static int do_request(struct lkl_disk disk, struct lkl_blk_req *req)
 {
 	unsigned long long offset = req->sector * 512;
+	bool write = req->type == LKL_DEV_BLK_TYPE_WRITE, join;
+	size_t total = 0;
 	int i;
 
 	switch (req->type) {
 	case LKL_DEV_BLK_TYPE_READ:
 	case LKL_DEV_BLK_TYPE_WRITE:
+		for (i = 0; i < req->count; i++)
+			total += req->buf[i].iov_len;
+		join = req->count > 1 && total <= sizeof(joined);
+		if (join && !transfer_joined(disk.handle, write, offset, req, total))
+			return LKL_DEV_BLK_STATUS_IOERR;
 		for (i = 0; i < req->count; i++) {
-			OVERLAPPED ov = { .Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32) };
 			struct iovec *b = &req->buf[i];
-			DWORD n = 0;
-			BOOL ok = req->type == LKL_DEV_BLK_TYPE_READ ?
-				ReadFile(disk.handle, b->iov_base, b->iov_len, &n, &ov) :
-				WriteFile(disk.handle, b->iov_base, b->iov_len, &n, &ov);
 
-			if (!ok || n != b->iov_len) {
-				fprintf(stderr, "disk %s failed at %llu: error %lu, %lu of %lu bytes\n",
-					req->type == LKL_DEV_BLK_TYPE_READ ? "read" : "write", offset,
-					ok ? 0 : GetLastError(), n, (unsigned long)b->iov_len);
+			if (!join && !transfer(disk.handle, write, offset, b->iov_base, b->iov_len))
 				return LKL_DEV_BLK_STATUS_IOERR;
-			}
-			if (req->type == LKL_DEV_BLK_TYPE_WRITE && !record_event(1, offset, b->iov_base, n))
+			/* recorded in parts, as a real disk may also have written only some of it when the power goes */
+			if (write && !record_event(1, offset, b->iov_base, b->iov_len))
 				return LKL_DEV_BLK_STATUS_IOERR;
-			offset += n;
+			offset += b->iov_len;
 		}
 		return LKL_DEV_BLK_STATUS_OK;
 	case LKL_DEV_BLK_TYPE_FLUSH:
@@ -1339,6 +1550,7 @@ static int usage(void)
 		"  --test      mount and unmount again, without making a drive\n"
 		"  --log=X     write messages to this file\n"
 		"  --service   set by a Windows service that runs this, so that Windows unmounts it when shutting down\n"
+		"  --check=N   for tests: compare every Nth answer about a folder with what Linux says\n"
 		"  --record=X  for tests: save every write and flush to this file\n");
 	return 2;
 }
@@ -1359,6 +1571,7 @@ static int run(int argc, char **argv)
 		else if (!strncmp(argv[i], "--mem=", 6)) mem = atoi(argv[i] + 6);
 		else if (!strncmp(argv[i], "--opts=", 7)) opts = argv[i] + 7;
 		else if (!strncmp(argv[i], "--files=", 8)) fds_wanted = atoi(argv[i] + 8);
+		else if (!strncmp(argv[i], "--check=", 8)) check_every = atoi(argv[i] + 8);
 		else if (!strncmp(argv[i], "--record=", 9)) record_path = argv[i] + 9;
 		else if (!strncmp(argv[i], "--log=", 6) || !strcmp(argv[i], "--service")) continue;	/* see main */
 		else if (argv[i][0] == '-') return usage();
@@ -1460,6 +1673,7 @@ static int run(int argc, char **argv)
 		ret = 1;
 	}
 	CloseHandle(disk.handle);
+	printf("folders: %lld answers from memory, %lld checked, %lld wrong\n", known_used, known_checked, known_wrong);
 	for (size_t i = 0; i < sizeof(timings) / sizeof(*timings); i++)
 		print_timing(timings[i]);
 	for (int i = 0; i < 3; i++)

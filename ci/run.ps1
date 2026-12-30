@@ -20,6 +20,9 @@ $Exe = (Resolve-Path $Exe).Path
 $drive = 'R:'
 $opts = if ($Scenario -eq 'zstd') { 'compress-force=zstd,commit=2' } else { 'commit=2' }   # commit often, as that's where things can go wrong
 
+# how often to compare what it remembers about folders with what Linux says. Those that are timed shouldn't do that much.
+$check = if ($Scenario -in 'copy', 'git', 'large') { 256 } else { 8 }
+
 Mount-DiskImage $Image | Out-Null
 $number = (Get-DiskImage $Image | Get-Disk).Number
 $part = "\\.\Harddisk${number}Partition1"
@@ -28,7 +31,7 @@ Get-Partition -DiskNumber $number | Format-Table PartitionNumber, DriveLetter, T
 $script:runs = 0
 function Start-Drive {
     $script:runs++
-    $a = @('--mem=1024', "--opts=$opts") + $(if ($Scenario -eq 'record') { "--record=$OutDir\record.bin" } elseif ($Scenario -in 'mapped', 'git') { '--files=500' }) + @($part, $drive)
+    $a = @('--mem=1024', "--opts=$opts") + $(if ($Scenario -eq 'record') { "--record=$OutDir\record.bin" } elseif ($Scenario -in 'mapped', 'git') { '--files=500' }) + @("--check=$check", $part, $drive)
     $script:proc = Start-Process $Exe -ArgumentList $a -PassThru -NoNewWindow `
         -RedirectStandardOutput "$out$runs" -RedirectStandardError "$out$runs.err"
     $null = $proc.Handle   # or the exit code is lost
@@ -97,6 +100,23 @@ Step 'basics' {
     New-Item "$w\Names\Other" -ItemType Directory | Out-Null
     [IO.File]::WriteAllText("$w\Names\Other\three.txt", '3')
     Assert 'folder made again' ([IO.File]::ReadAllText("$w\Names\OTHER\THREE.TXT") -ceq '3' -and @(Get-ChildItem "$w\Names" -Recurse).Count -eq 2)
+    # and so must what it remembers about the folder itself. WinFsp may give an older answer for a second.
+    function Changed($Folder, [scriptblock]$Do) {
+        $before = [IO.Directory]::GetLastWriteTimeUtc($Folder)
+        Start-Sleep -Milliseconds 50
+        & $Do
+        foreach ($i in 1..30) { if ([IO.Directory]::GetLastWriteTimeUtc($Folder) -gt $before) { return $true }; Start-Sleep -Milliseconds 100 }
+        $false
+    }
+    Assert 'folder time: new file' (Changed "$w\Names" { [IO.File]::WriteAllText("$w\Names\four.txt", '4') })
+    Assert 'folder time: moved'    (Changed "$w\NAMES\other" { [IO.File]::Move("$w\Names\four.txt", "$w\Names\Other\four.txt") })
+    Assert 'folder time: deleted'  (Changed "$w\Names\Other" { [IO.File]::Delete("$w\NAMES\OTHER\FOUR.TXT") })
+    [IO.Directory]::SetLastWriteTimeUtc("$w\Names\Other", [datetime]'2021-02-03T04:05:06Z')
+    Start-Sleep 2
+    Assert 'folder time: set'      ([IO.Directory]::GetLastWriteTimeUtc("$w\names\other") -eq ([datetime]'2021-02-03T04:05:06Z').ToUniversalTime())
+    [IO.Directory]::Move("$w\Names", "$w\Moved")
+    New-Item "$w\Names\Other" -ItemType Directory | Out-Null
+    Assert 'a new folder there'    ([IO.File]::Exists("$w\MOVED\OTHER\THREE.TXT") -and -not [IO.File]::Exists("$w\Names\Other\three.txt"))
     $v = [IO.DriveInfo]::new('R')
     "format=$($v.DriveFormat) free_mb=$([math]::Round($v.AvailableFreeSpace / 1MB)) of $([math]::Round($v.TotalSize / 1MB))"
 }
@@ -273,6 +293,11 @@ if ($Scenario -in 'mapped', 'git') {   # or this didn't test what it's for
     Assert 'too few files were put aside' ($m -and [int]$m.Matches[0].Groups[1].Value -gt 1000)
     if ($Scenario -eq 'mapped') { Assert 'too few files were opened again' ([int]$m.Matches[0].Groups[2].Value -gt 1000) }
 }
+# from every start, but the one that was killed on purpose had no chance to say it
+$folders = @(Select-String -Path "$out*" -Pattern '^folders: (\d+) answers from memory, (\d+) checked, (\d+) wrong')
+$folders.Line | Tee-Object $log -Append | Out-Host
+Assert 'what it remembered about folders' ($folders -and -not ($folders | Where-Object { [int]$_.Matches[0].Groups[3].Value }))
+Assert 'too little was checked' (($folders | ForEach-Object { [int]$_.Matches[0].Groups[2].Value } | Measure-Object -Sum).Sum -gt 20)
 Dismount-DiskImage $Image | Out-Null
 'detached cleanly' | Tee-Object $log -Append | Out-Host
 if ($Scenario -eq 'crash') { foreach ($i in 1..3) { Copy-Item $log "$OutDir\cut$i" } }
