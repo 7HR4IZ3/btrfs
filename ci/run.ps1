@@ -13,7 +13,7 @@ trap {
     Write-Annotation error "$Scenario crash" @(Get-CrashNames ($Exe -replace '\.exe$', '-symbols.exe') @(Get-Content "$out*" -ErrorAction Ignore))
     break
 }
-Add-Type -Path "$PSScriptRoot\Stress.cs", "$PSScriptRoot\More.cs"
+Add-Type -Path "$PSScriptRoot\Stress.cs", "$PSScriptRoot\More.cs", "$PSScriptRoot\Extra.cs"
 $env:PATH += ";${env:ProgramFiles(x86)}\WinFsp\bin"
 $Image = (Resolve-Path $Image).Path
 $Exe = (Resolve-Path $Exe).Path
@@ -28,7 +28,8 @@ Get-Partition -DiskNumber $number | Format-Table PartitionNumber, DriveLetter, T
 $script:runs = 0
 function Start-Drive {
     $script:runs++
-    $script:proc = Start-Process $Exe -ArgumentList '--mem=1024', "--opts=$opts", $part, $drive -PassThru -NoNewWindow `
+    $a = @('--mem=1024', "--opts=$opts") + $(if ($Scenario -eq 'record') { "--record=$OutDir\record.bin" }) + @($part, $drive)
+    $script:proc = Start-Process $Exe -ArgumentList $a -PassThru -NoNewWindow `
         -RedirectStandardOutput "$out$runs" -RedirectStandardError "$out$runs.err"
     $null = $proc.Handle   # or the exit code is lost
     foreach ($i in 1..120) {
@@ -51,11 +52,22 @@ function Step($Name, [scriptblock]$Body) {
     "{0,-28} {1,5:n0}s  {2}" -f $Name, $t.Elapsed.TotalSeconds, ($r -join ' ') | Tee-Object $log -Append | Out-Host
     Start-Sleep 3
 }
+function Run($Program) {
+    $o = & $Program @args 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "$Program $args ended with $LASTEXITCODE`: $($o | Select-Object -Last 5)" }
+    $o
+}
+function Copy-Tree($From, $To) {
+    $o = robocopy $From $To /E /MT:8 /R:0 /NFL /NDL /NJH /NP
+    if ($LASTEXITCODE -ge 8) { throw "robocopy ended with $LASTEXITCODE`: $($o | Where-Object { $_ } | Select-Object -Last 12)" }
+}
 function Assert($What, $Ok) { if (-not $Ok) { throw "wrong: $What" } }
 
 # --- does it work at all?
-$p = Start-Process $Exe -ArgumentList '--test', $part -PassThru -NoNewWindow -Wait -RedirectStandardOutput "${out}0" -RedirectStandardError "${out}0.err"
-if ($p.ExitCode -ne 0) { throw "mounting and unmounting ended with exit code $($p.ExitCode)" }
+if ($Scenario -ne 'record') {   # that one has to record everything that is ever written
+    $p = Start-Process $Exe -ArgumentList '--test', $part -PassThru -NoNewWindow -Wait -RedirectStandardOutput "${out}0" -RedirectStandardError "${out}0.err"
+    if ($p.ExitCode -ne 0) { throw "mounting and unmounting ended with exit code $($p.ExitCode)" }
+}
 Start-Drive
 $w = "$drive\windows"
 New-Item $w -ItemType Directory | Out-Null
@@ -115,6 +127,81 @@ switch ($Scenario) {
         Step 'delete half'           { [More]::Thin("$w\Fill", 2) }
         Start-Sleep 10
         Step 'edit at the end'       { [More]::Edit("$w\End", @(), 4, 300, 4, $true) }
+    }
+    'record' {
+        Step 'journal' { [More]::Journal("$w\Journal", 4, 60, "$OutDir\record.bin", "$OutDir\journal.txt") }
+    }
+    'large' {
+        Step 'one large folder' { [More]::LargeFolder("$w\Large", 20000, 240) }
+    }
+    'apps' {
+        $git = 'C:\Program Files\Git'
+        Step 'robocopy'         { Copy-Tree $git "$w\Git"; [More]::CompareTree($git, "$w\Git") }
+        Step 'copy on the disk' { Copy-Tree "$w\Git" "$w\Git2"; [More]::CompareTree("$w\Git", "$w\Git2") }
+        Step 'delete the copy'  { Run cmd /c rd /s /q "$w\Git"; Assert 'gone' (-not (Test-Path "$w\Git")); [More]::Forget("$w\Git\") }
+        Run git config --global safe.directory '*'
+        Run git config --global core.autocrlf false
+        Run git config --global user.name test
+        Run git config --global user.email test@example.invalid
+        Step 'git: commit' {
+            Copy-Tree "$w\Git2\usr\share" "$w\Repo"
+            Run git -C "$w\Repo" init -q
+            Run git -C "$w\Repo" add -A
+            Run git -C "$w\Repo" commit -qm first
+            Run git -C "$w\Repo" fsck --full
+            "files=$(@(Run git -C "$w\Repo" ls-files).Count) changed=$(@(Run git -C "$w\Repo" status --porcelain).Count)"
+        }
+        Step 'git: clone and pack' {
+            Run git clone -q --no-local "$w\Repo" "$w\Clone"
+            Run git -C "$w\Clone" gc -q
+            Run git -C "$w\Clone" fsck --full
+            "files=$(@(Run git -C "$w\Clone" ls-files).Count) changed=$(@(Run git -C "$w\Clone" status --porcelain).Count)"
+        }
+        Step '7-Zip' {
+            Run 7z a -mx1 "$w\git.7z" "$w\Git2" | Out-Null
+            Run 7z x "-o$w\Unpacked" "$w\git.7z" | Out-Null
+            [More]::CompareTree("$w\Git2", "$w\Unpacked\Git2")
+        }
+    }
+    'pause' {
+        Step 'files made before' { [More]::Edit("$w\Before", @(), 4, 300, 1, $true) }
+        [More]::StartChurn("$w\During")
+        Start-Sleep 5
+        Step 'frozen for 45 s'   { [More]::Freeze($proc.Id, 45); Start-Sleep 10; [More]::StopChurn() }
+        Step 'files made after'  { [More]::Edit("$w\After", @(), 4, 300, 2, $true) }
+        Step 'clock moved' {
+            $late = foreach ($h in 1, -1) {
+                Set-Date (Get-Date).AddHours($h) | Out-Null
+                Start-Sleep 8
+                [IO.File]::WriteAllText("$w\clock$h.txt", 'x')
+                [math]::Round(([datetime]::UtcNow - [IO.File]::GetLastWriteTimeUtc("$w\clock$h.txt")).TotalSeconds, 1)
+            }
+            foreach ($l in $late) { Assert "the time of a new file, which is $l s off" ([math]::Abs($l) -lt 2) }
+            "seconds off: $late"
+        }
+        # As a service, which is how Windows can tell it that it's shutting down. The service doesn't have WinFsp in its path.
+        Stop-Drive
+        Copy-Item "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.dll" (Split-Path $Exe)
+        New-Service linuxbtrfs-test -StartupType Manual -BinaryPathName "`"$Exe`" --service --log=${out}-service --mem=1024 --opts=$opts $part $drive" | Out-Null
+        foreach ($i in 1..3) {
+            Start-Service linuxbtrfs-test
+            foreach ($j in 1..60) { if (Test-Path "$drive\") { break }; Start-Sleep -Milliseconds 500 }
+            $r = [More]::Edit("$w\Service$i", @(), 4, 150, 10 + $i, $false)
+            [More]::StartChurn("$w\Busy$i")
+            Start-Sleep 4
+            $t = [Diagnostics.Stopwatch]::StartNew()
+            Stop-Service linuxbtrfs-test
+            $s = Get-CimInstance Win32_Service -Filter "Name='linuxbtrfs-test'"
+            "service $i`: $r; stopped while busy in $([math]::Round($t.Elapsed.TotalSeconds, 1)) s, state=$($s.State) exit=$($s.ExitCode)" | Tee-Object $log -Append | Out-Host
+            [More]::StopChurn() | Out-Host
+            Assert 'the service stops without errors' ($s.State -eq 'Stopped' -and $s.ExitCode -eq 0)
+        }
+        $ms = Get-ItemPropertyValue HKLM:\SYSTEM\CurrentControlSet\Services\linuxbtrfs-test PreshutdownTimeout
+        "Windows gives it $ms ms at shutdown" | Tee-Object $log -Append | Out-Host
+        Assert 'the time at shutdown' ($ms -eq 120000)
+        Start-Drive
+        [More]::WriteManifest($w, "$OutDir\manifest.sha256") | Out-Null
+        Step 'after the service' { [More]::CheckList($w, "$OutDir\manifest.sha256") }
     }
     'crash' {
         # A shadow copy of C: holds the disk image as it was at one instant, just as if the power had gone.

@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <ctype.h>
+#include <io.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -30,6 +31,13 @@ static size_t base_len;
 static volatile LONG fd_open[MAX_FDS];	/* so that all can be closed before unmounting */
 static struct fuse *the_fuse;
 static volatile LONG flushes;
+static HANDLE stop_event;		/* set to unmount and end */
+
+static HANDLE record = INVALID_HANDLE_VALUE;	/* for tests: every write and flush, in order */
+static SRWLOCK record_lock = SRWLOCK_INIT;
+
+static bool is_service;
+static SERVICE_STATUS_HANDLE service;
 
 /* ---- errors: WinFsp wants the numbers that Microsoft's C library uses ---- */
 
@@ -560,7 +568,18 @@ static int disk_capacity(struct lkl_disk disk, unsigned long long *res)
 	return 0;
 }
 
-static int disk_request(struct lkl_disk disk, struct lkl_blk_req *req)
+/* The header is the type (1 write, 2 flush), the length and the offset, and the data of a write follows. */
+static bool record_event(uint32_t type, uint64_t offset, const void *data, uint32_t len)
+{
+	struct { uint32_t type, len; uint64_t offset; } head = { type, len, offset };
+	DWORD n;
+
+	return record == INVALID_HANDLE_VALUE ||
+		(WriteFile(record, &head, sizeof(head), &n, NULL) && n == sizeof(head) &&
+		 (!len || (WriteFile(record, data, len, &n, NULL) && n == len)));
+}
+
+static int do_request(struct lkl_disk disk, struct lkl_blk_req *req)
 {
 	unsigned long long offset = req->sector * 512;
 	int i;
@@ -582,6 +601,8 @@ static int disk_request(struct lkl_disk disk, struct lkl_blk_req *req)
 					ok ? 0 : GetLastError(), n, (unsigned long)b->iov_len);
 				return LKL_DEV_BLK_STATUS_IOERR;
 			}
+			if (req->type == LKL_DEV_BLK_TYPE_WRITE && !record_event(1, offset, b->iov_base, n))
+				return LKL_DEV_BLK_STATUS_IOERR;
 			offset += n;
 		}
 		return LKL_DEV_BLK_STATUS_OK;
@@ -592,10 +613,24 @@ static int disk_request(struct lkl_disk disk, struct lkl_blk_req *req)
 			return LKL_DEV_BLK_STATUS_IOERR;
 		}
 		InterlockedIncrement(&flushes);
-		return LKL_DEV_BLK_STATUS_OK;
+		return record_event(2, 0, NULL, 0) ? LKL_DEV_BLK_STATUS_OK : LKL_DEV_BLK_STATUS_IOERR;
 	}
 
 	return LKL_DEV_BLK_STATUS_UNSUP;
+}
+
+static int disk_request(struct lkl_disk disk, struct lkl_blk_req *req)
+{
+	int ret;
+
+	if (record == INVALID_HANDLE_VALUE)
+		return do_request(disk, req);
+	/* one at a time, or the order in the record could differ from the real one */
+	AcquireSRWLockExclusive(&record_lock);
+	ret = do_request(disk, req);
+	ReleaseSRWLockExclusive(&record_lock);
+
+	return ret;
 }
 
 static struct lkl_dev_blk_ops disk_ops = { .get_capacity = disk_capacity, .request = disk_request };
@@ -633,6 +668,59 @@ static void event_name(char *out, size_t size, const char *drive)
 	snprintf(out, size, "Global\\linuxbtrfs-stop-%c", toupper((unsigned char)drive[0]));
 }
 
+static struct __lkl__kernel_timespec windows_time(void)
+{
+	struct __lkl__kernel_timespec ts;
+	ULARGE_INTEGER now;
+	FILETIME ft;
+
+	GetSystemTimePreciseAsFileTime(&ft);
+	now.LowPart = ft.dwLowDateTime;
+	now.HighPart = ft.dwHighDateTime;
+	now.QuadPart -= 116444736000000000ULL;	/* 1601 to 1970 */
+	ts.tv_sec = now.QuadPart / 10000000;
+	ts.tv_nsec = now.QuadPart % 10000000 * 100;
+
+	return ts;
+}
+
+/* Linux only counts from the time it was given, so follow Windows after sleep or when someone sets the clock. */
+static DWORD WINAPI follow_clock(void *unused)
+{
+	while (WaitForSingleObject(stop_event, 5000) == WAIT_TIMEOUT) {
+		struct __lkl__kernel_timespec linux_now, now;
+		long long ms;
+
+		if (lkl_sys_clock_gettime(LKL_CLOCK_REALTIME, &linux_now))
+			continue;
+		now = windows_time();
+		ms = (now.tv_sec - linux_now.tv_sec) * 1000LL + (now.tv_nsec - linux_now.tv_nsec) / 1000000;
+		if (ms > -500 && ms < 500)
+			continue;
+		if (!lkl_sys_clock_settime(LKL_CLOCK_REALTIME, &now))
+			printf("moved the clock by %lld ms\n", ms);
+	}
+
+	return 0;
+}
+
+static void service_status(DWORD state, DWORD error)
+{
+	static volatile LONG checkpoint;
+	bool pending = state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING;
+	SERVICE_STATUS st = {
+		.dwServiceType = SERVICE_WIN32_OWN_PROCESS,
+		.dwCurrentState = state,
+		.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN : 0,
+		.dwWin32ExitCode = error,
+		.dwCheckPoint = pending ? InterlockedIncrement(&checkpoint) : 0,
+		.dwWaitHint = pending ? 120000 : 0,
+	};
+
+	if (is_service)
+		SetServiceStatus(service, &st);
+}
+
 static DWORD WINAPI wait_for_stop(void *event)
 {
 	WaitForSingleObject(event, INFINITE);
@@ -646,8 +734,6 @@ static int start_linux(int mem, int disk_id, bool ro, const char *opts)
 {
 	struct lkl_rlimit64 files = { MAX_FDS, MAX_FDS };
 	struct __lkl__kernel_timespec ts;
-	ULARGE_INTEGER now;
-	FILETIME ft;
 	long long ret;
 
 	ret = lkl_start_kernel("mem=%dM loglevel=5", mem);
@@ -656,12 +742,7 @@ static int start_linux(int mem, int disk_id, bool ro, const char *opts)
 		return -1;
 	}
 
-	GetSystemTimePreciseAsFileTime(&ft);
-	now.LowPart = ft.dwLowDateTime;
-	now.HighPart = ft.dwHighDateTime;
-	now.QuadPart -= 116444736000000000ULL;	/* 1601 to 1970 */
-	ts.tv_sec = now.QuadPart / 10000000;
-	ts.tv_nsec = now.QuadPart % 10000000 * 100;
+	ts = windows_time();
 	ret = lkl_sys_clock_settime(LKL_CLOCK_REALTIME, &ts);
 	if (ret)
 		fprintf(stderr, "can't set the clock: %s\n", lkl_strerror(ret));
@@ -748,22 +829,21 @@ static int usage(void)
 		"  --ro        read-only\n"
 		"  --mem=N     memory for Linux in MB (default 512)\n"
 		"  --opts=X    btrfs mount options, such as compress=zstd\n"
-		"  --test      mount and unmount again, without making a drive\n");
+		"  --test      mount and unmount again, without making a drive\n"
+		"  --log=X     write messages to this file\n"
+		"  --service   set by a Windows service that runs this, so that Windows unmounts it when shutting down\n"
+		"  --record=X  for tests: save every write and flush to this file\n");
 	return 2;
 }
 
-int main(int argc, char **argv)
+static int run(int argc, char **argv)
 {
-	const char *path = NULL, *drive = NULL, *opts = "";
+	const char *path = NULL, *drive = NULL, *opts = "", *record_path = NULL;
 	bool ro = false, test = false, stop = false;
 	int mem = 512, disk_id, ret = 1;
 	struct lkl_disk disk = { .ops = &disk_ops };
-	HANDLE event = NULL;
+	HANDLE event = NULL, clock = NULL;
 	char name[64];
-
-	setvbuf(stdout, NULL, _IONBF, 0);
-	setvbuf(stderr, NULL, _IONBF, 0);
-	AddVectoredExceptionHandler(1, report_crash);
 
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--ro")) ro = true;
@@ -771,6 +851,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--stop")) stop = true;
 		else if (!strncmp(argv[i], "--mem=", 6)) mem = atoi(argv[i] + 6);
 		else if (!strncmp(argv[i], "--opts=", 7)) opts = argv[i] + 7;
+		else if (!strncmp(argv[i], "--record=", 9)) record_path = argv[i] + 9;
+		else if (!strncmp(argv[i], "--log=", 6) || !strcmp(argv[i], "--service")) continue;	/* see main */
 		else if (argv[i][0] == '-') return usage();
 		else if (!path && !stop) path = argv[i];
 		else if (!drive) drive = argv[i];
@@ -788,6 +870,14 @@ int main(int argc, char **argv)
 		}
 		if (stop)
 			return SetEvent(event) ? 0 : 1;
+		stop_event = event;
+	}
+	if (record_path) {
+		record = CreateFileA(record_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+		if (record == INVALID_HANDLE_VALUE) {
+			fprintf(stderr, "can't create %s: error %lu\n", record_path, GetLastError());
+			return 1;
+		}
 	}
 
 	printf("linuxbtrfs. Uses WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, "
@@ -827,12 +917,18 @@ int main(int argc, char **argv)
 			ret = 1;
 		} else {
 			CloseHandle(CreateThread(NULL, 0, wait_for_stop, event, 0, NULL));
+			clock = CreateThread(NULL, 0, follow_clock, NULL, 0, NULL);
 			printf("starting drive %s\n", drive);
+			service_status(SERVICE_RUNNING, 0);
 			if (fuse_loop_mt(the_fuse)) {
 				fprintf(stderr, "WinFsp stopped with an error\n");
 				ret = 1;
 			}
+			service_status(SERVICE_STOP_PENDING, 0);
 			fuse_unmount(drive, ch);
+			SetEvent(event);
+			if (clock)
+				WaitForSingleObject(clock, INFINITE);	/* it must not call Linux after that has ended */
 		}
 	}
 
@@ -847,4 +943,89 @@ int main(int argc, char **argv)
 	printf("%s\n", ret ? "stopped with errors" : "unmounted cleanly");
 
 	return ret;
+}
+
+/* ---- running as a Windows service ---- */
+
+static int main_argc;
+static char **main_argv;
+
+static DWORD WINAPI service_control(DWORD control, DWORD type, void *data, void *context)
+{
+	switch (control) {
+	case SERVICE_CONTROL_STOP:
+	case SERVICE_CONTROL_PRESHUTDOWN:
+		printf(control == SERVICE_CONTROL_STOP ? "service: stopping\n" : "service: Windows is shutting down\n");
+		service_status(SERVICE_STOP_PENDING, 0);
+		if (stop_event)
+			SetEvent(stop_event);
+		return NO_ERROR;
+	case SERVICE_CONTROL_INTERROGATE:
+		return NO_ERROR;
+	}
+
+	return ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+/* Windows only waits 10 seconds for a service when shutting down, unless it asks for more. */
+static void ask_for_time(const char *name)
+{
+	SERVICE_PRESHUTDOWN_INFO info = { .dwPreshutdownTimeout = 120000 };
+	SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
+	SC_HANDLE s = scm ? OpenServiceA(scm, name, SERVICE_CHANGE_CONFIG) : NULL;
+
+	if (!s || !ChangeServiceConfig2A(s, SERVICE_CONFIG_PRESHUTDOWN_INFO, &info))
+		fprintf(stderr, "can't ask for more time at shutdown: error %lu\n", GetLastError());
+	if (s)
+		CloseServiceHandle(s);
+	if (scm)
+		CloseServiceHandle(scm);
+}
+
+static VOID WINAPI service_main(DWORD argc, char **argv)
+{
+	int ret;
+
+	service = RegisterServiceCtrlHandlerExA(argv[0], service_control, NULL);
+	if (!service)
+		return;
+	is_service = true;
+	service_status(SERVICE_START_PENDING, 0);
+	ask_for_time(argv[0]);
+	ret = run(main_argc, main_argv);
+	service_status(SERVICE_STOPPED, ret ? ERROR_GEN_FAILURE : 0);
+}
+
+int main(int argc, char **argv)
+{
+	static const SERVICE_TABLE_ENTRYA table[] = { { "", service_main }, { NULL, NULL } };
+	bool as_service = false;
+
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--service")) {
+			as_service = true;
+		} else if (!strncmp(argv[i], "--log=", 6)) {
+			if (!freopen(argv[i] + 6, "a", stdout) || !freopen(argv[i] + 6, "a", stderr))
+				return 1;
+			/* LKL prints to number 1, which a service doesn't have */
+			if (_fileno(stdout) != 1)
+				_dup2(_fileno(stdout), 1);
+			SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(_fileno(stderr)));	/* for report_crash */
+		}
+	}
+	setvbuf(stdout, NULL, _IONBF, 0);
+	setvbuf(stderr, NULL, _IONBF, 0);
+	AddVectoredExceptionHandler(1, report_crash);
+
+	if (!as_service)
+		return run(argc, argv);
+
+	main_argc = argc;
+	main_argv = argv;
+	if (!StartServiceCtrlDispatcherA(table)) {
+		fprintf(stderr, "--service only works when Windows starts it as a service: error %lu\n", GetLastError());
+		return 1;
+	}
+
+	return 0;
 }

@@ -6,7 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
-public static class More {
+public static partial class More {
     // What each file should hold, so that the manifest doesn't depend on what the driver reads back
     static readonly SortedDictionary<string, string> known = new SortedDictionary<string, string>(StringComparer.Ordinal);
     static readonly Dictionary<string, int> errors = new Dictionary<string, int>();

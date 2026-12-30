@@ -82,7 +82,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [main, races, zstd, full, crash]
+        scenario: [main, races, zstd, full, crash, record, large, apps, pause]
     defaults:
       run:
         shell: pwsh
@@ -94,7 +94,7 @@ jobs:
           path: C:\program
       - uses: actions/download-artifact@v4
         with:
-          name: image-${{ matrix.scenario == 'main' && '8G' || '2G' }}
+          name: image-${{ (matrix.scenario == 'main' || matrix.scenario == 'apps') && '8G' || '2G' }}
           path: C:\test
       - name: Install WinFsp
         run: |
@@ -138,7 +138,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [main, races, zstd, full, crash]
+        scenario: [main, races, zstd, full, crash, record, large, apps, pause]
     env:
       NAME: ${{ matrix.scenario }}
     steps:
@@ -150,7 +150,7 @@ jobs:
           path: result
       - uses: actions/download-artifact@v4
         with:
-          name: image-${{ matrix.scenario == 'main' && '8G' || '2G' }}
+          name: image-${{ (matrix.scenario == 'main' || matrix.scenario == 'apps') && '8G' || '2G' }}
           path: untouched
       - name: Check the disks
         run: |
@@ -177,3 +177,34 @@ jobs:
           name: check-${{ matrix.scenario }}
           path: logs
           retention-days: 14
+
+  # Cuts the power at many points of what was recorded, dropping some of what wasn't flushed
+  cuts:
+    needs: windows
+    if: ${{ !cancelled() && needs.windows.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -qy qemu-utils btrfs-progs
+      - uses: actions/download-artifact@v4
+        with:
+          name: result-record
+          path: result
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-2G
+          path: untouched
+      - name: Cut the power
+        run: |
+          qemu-img convert -O raw untouched/fs.vhdx whole.raw
+          dd if=whole.raw of=disk.raw bs=1M skip=1 conv=sparse status=none   # the partition starts there
+          sudo mkdir -p /mnt/cuts
+          sudo CUTS_DIR=/mnt/cuts python3 ci/cuts.py disk.raw result/record.bin result/journal.txt windows/Journal 60 ${{ matrix.seed }} > cuts.txt 2>&1 || bad=1
+          cat cuts.txt
+          bash ci/annotate.sh "$([ -n "${bad:-}" ] && echo error || echo notice)" "power cuts ${{ matrix.seed }}" cuts.txt
+          exit ${bad:-0}
