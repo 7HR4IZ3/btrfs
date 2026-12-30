@@ -38,4 +38,10 @@ x86_64-w64-mingw32-gcc -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-f
     -Wl,--enable-auto-image-base -Wl,--image-base -Wl,0x10000000 -Wl,--enable-auto-import \
     -o "$dest/linuxbtrfs-symbols.exe" "$here/src/linuxbtrfs.c" "$OUT/liblkl.a" "$dll" -lws2_32
 x86_64-w64-mingw32-strip -o "$dest/linuxbtrfs.exe" "$dest/linuxbtrfs-symbols.exe"
+# TEMPORARY: the program before it had timings, to compare how long starting and stopping takes
+x86_64-w64-mingw32-gcc -O2 -g -w -fno-strict-aliasing \
+    -D__USE_MINGW_ANSI_STDIO=1 -I"$OUT/include" -I"$OUT/include/mingw32" -I"$inc" \
+    -Wl,--enable-auto-image-base -Wl,--image-base -Wl,0x10000000 -Wl,--enable-auto-import \
+    -o "$dest/old.exe" "$here/ci/old.c" "$OUT/liblkl.a" "$dll" -lws2_32
+x86_64-w64-mingw32-strip "$dest/old.exe"
 ls -l "$dest"

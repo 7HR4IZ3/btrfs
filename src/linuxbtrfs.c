@@ -80,6 +80,23 @@ static void print_timing(const struct timing *t)
 	       t->slowest * 1000.0 / f.QuadPart, t->bytes >> 20);
 }
 
+/* Says how long after its start the program got here, and how much processor time that took. */
+static void reached(const char *what)
+{
+	FILETIME start, end, kernel, user, now;
+	char text[128];
+	int n;
+
+#define MS(t) (((ULONGLONG)(t).dwHighDateTime << 32 | (t).dwLowDateTime) / 10000)
+	GetSystemTimeAsFileTime(&now);
+	if (!GetProcessTimes(GetCurrentProcess(), &start, &end, &kernel, &user))
+		return;
+	n = snprintf(text, sizeof(text), "%s after %llu ms, processor %llu ms\n", what, MS(now) - MS(start),
+		     MS(kernel) + MS(user));
+	fwrite(text, 1, n, stdout);
+#undef MS
+}
+
 /* ---- errors: WinFsp wants the numbers that Microsoft's C library uses ---- */
 
 static int err_out(long long ret)
@@ -602,19 +619,26 @@ static bool same_folder(const struct lkl_statx *a, const struct lkl_statx *b)
 /* For tests: compares what was remembered with what Linux says. */
 static void check_known(const char *path, const char *real, const struct lkl_statx *sx)
 {
-	struct lkl_statx now;
-	char p[PATH_LEN];
+	struct lkl_statx now, later;
+	char p[PATH_LEN], again[PATH_LEN];
 	int err = look_up(path, p, &now, false);
 
+	if (!err && !now.stx_mode)
+		err = do_statx(LKL_AT_FDCWD, p, &now);
 	InterlockedIncrement64(&known_checked);
 	if (!err && !strcmp(p, real) && same_folder(&now, sx))
 		return;
 	/* it can be changing right now, but then it's forgotten very soon */
 	Sleep(1000);
-	if (!find_known(path, strlen(path), p, &now) || strcmp(p, real) || !same_folder(&now, sx))
+	if (!find_known(path, strlen(path), again, &later) || strcmp(again, real) || !same_folder(&later, sx))
 		return;
 	if (InterlockedIncrement64(&known_wrong) <= 10)
-		fprintf(stderr, "wrong: remembered %s as %s, which isn't true any more\n", path, real);
+		fprintf(stderr, "wrong: remembered %s as %s, but it's %s, error %d, mode %o not %o, inode %llu not %llu, "
+			"size %llu not %llu, changed %lld.%09u not %lld.%09u\n", path, real, p, err, now.stx_mode, sx->stx_mode,
+			(unsigned long long)now.stx_ino, (unsigned long long)sx->stx_ino,
+			(unsigned long long)now.stx_size, (unsigned long long)sx->stx_size,
+			(long long)now.stx_ctime.tv_sec, now.stx_ctime.tv_nsec,
+			(long long)sx->stx_ctime.tv_sec, sx->stx_ctime.tv_nsec);
 }
 
 static int op_getattr(const char *path, struct fuse_stat *st)
@@ -1465,6 +1489,7 @@ static int start_linux(int mem, int disk_id, bool ro, const char *opts)
 	if (ret)
 		fprintf(stderr, "can't raise the limit of open files: %s\n", lkl_strerror(ret));
 
+	reached("Linux started");
 	ret = lkl_mount_dev(disk_id, 0, "btrfs", LKL_MS_NOATIME | (ro ? LKL_MS_RDONLY : 0), opts, base, sizeof(base));
 	if (ret) {
 		fprintf(stderr, "can't mount the disk: %s\n", lkl_strerror(ret));
@@ -1497,7 +1522,9 @@ static int stop_linux(int disk_id)
 	ret = lkl_umount_dev(disk_id, 0, 0, 30000);
 	if (ret)
 		fprintf(stderr, "can't unmount: %s\n", lkl_strerror(ret));
+	reached("unmounted");
 	lkl_sys_halt();
+	reached("Linux stopped");
 
 	return ret ? -1 : 0;
 }
@@ -1608,6 +1635,7 @@ static int run(int argc, char **argv)
 	printf("linuxbtrfs. Uses WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, "
 	       "https://github.com/winfsp/winfsp\n");
 
+	reached("running");
 	disk.handle = open_disk(path, ro);
 	if (disk.handle == INVALID_HANDLE_VALUE)
 		return 1;
@@ -1627,7 +1655,7 @@ static int run(int argc, char **argv)
 	}
 	if (start_linux(mem, disk_id, ro, opts))
 		return 1;
-	printf("Linux has mounted it\n");
+	reached("Linux has mounted it");
 
 	ret = 0;
 	if (!test) {
@@ -1673,11 +1701,13 @@ static int run(int argc, char **argv)
 		ret = 1;
 	}
 	CloseHandle(disk.handle);
+	reached("disk closed");
 	printf("folders: %lld answers from memory, %lld checked, %lld wrong\n", known_used, known_checked, known_wrong);
 	for (size_t i = 0; i < sizeof(timings) / sizeof(*timings); i++)
 		print_timing(timings[i]);
 	for (int i = 0; i < 3; i++)
 		print_timing(&time_disk[i]);
+	reached("printed");
 	printf("%s\n", ret ? "stopped with errors" : "unmounted cleanly");
 
 	return ret;
