@@ -986,14 +986,14 @@ static void *op_init(struct fuse_conn_info *conn)
 	return NULL;
 }
 
-#define TIMED(name, params, args, bytes)					\
-	static struct timing time_##name = { .name = #name };			\
-	static int timed_##name params						\
+#define TIMED(op, params, args, bytes)					\
+	static struct timing time_##op = { .name = #op };			\
+	static int timed_##op params						\
 	{									\
 		LONG64 start = ticks_now();					\
-		int ret = op_##name args;					\
+		int ret = op_##op args;					\
 										\
-		took(&time_##name, start, bytes);				\
+		took(&time_##op, start, bytes);				\
 		return ret;							\
 	}
 
