@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:   # a newer commit replaces the run of an older one
+  group: linux-route
+  cancel-in-progress: true
+
 env:
   LKL_SHA: 81e4bf92d7b9af95ddf37b11908824e6dc3f4913
   WINFSP_URL: https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi
@@ -82,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [main, races, zstd, full, crash, record, large, apps, pause]
+        scenario: [main, races, zstd, full, crash, large, copy, git, pause]
     defaults:
       run:
         shell: pwsh
@@ -94,7 +98,7 @@ jobs:
           path: C:\program
       - uses: actions/download-artifact@v4
         with:
-          name: image-${{ (matrix.scenario == 'main' || matrix.scenario == 'apps') && '8G' || '2G' }}
+          name: image-${{ contains(fromJSON('["main", "copy", "git"]'), matrix.scenario) && '8G' || '2G' }}
           path: C:\test
       - name: Install WinFsp
         run: |
@@ -107,6 +111,37 @@ jobs:
         if: always()
         with:
           name: result-${{ matrix.scenario }}
+          path: C:\test
+          retention-days: 3
+
+  # records every write and flush, for the power cuts below
+  record:
+    needs: [build, image]
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: program
+          path: C:\program
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-2G
+          path: C:\test
+      - name: Install WinFsp
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/i', 'C:\program\winfsp.msi', '/qn', '/norestart' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec ended with $($p.ExitCode)" }
+      - name: Workload
+        run: ./ci/run.ps1 -Image C:\test\fs.vhdx -OutDir C:\test -Exe C:\program\linuxbtrfs.exe -Scenario record
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-record
           path: C:\test
           retention-days: 3
 
@@ -138,7 +173,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [main, races, zstd, full, crash, record, large, apps, pause]
+        scenario: [main, races, zstd, full, crash, large, copy, git, pause]
     env:
       NAME: ${{ matrix.scenario }}
     steps:
@@ -150,7 +185,7 @@ jobs:
           path: result
       - uses: actions/download-artifact@v4
         with:
-          name: image-${{ (matrix.scenario == 'main' || matrix.scenario == 'apps') && '8G' || '2G' }}
+          name: image-${{ contains(fromJSON('["main", "copy", "git"]'), matrix.scenario) && '8G' || '2G' }}
           path: untouched
       - name: Check the disks
         run: |
@@ -180,14 +215,13 @@ jobs:
 
   # Cuts the power at many points of what was recorded, dropping some of what wasn't flushed
   cuts:
-    needs: windows
-    if: ${{ !cancelled() && needs.windows.result != 'skipped' }}
+    needs: record
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        seed: [1, 2, 3]
+        seed: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update -q && sudo apt-get install -qy qemu-utils btrfs-progs
@@ -199,12 +233,21 @@ jobs:
         with:
           name: image-2G
           path: untouched
+      - name: Check the disk as it was at the end
+        if: matrix.seed == 1
+        run: |
+          mkdir -p logs
+          sudo env RM_FIRST=1 DD_MB=300 bash ci/check-image.sh untouched untouched logs | tee logs/rows.txt
+          sudo env RM_FIRST=1 DD_MB=300 bash ci/check-image.sh record result logs | tee -a logs/rows.txt; bad=${PIPESTATUS[0]}
+          bash ci/annotate.sh notice 'record rows' logs/rows.txt
+          exit $bad
       - name: Cut the power
+        if: always()
         run: |
           qemu-img convert -O raw untouched/fs.vhdx whole.raw
           dd if=whole.raw of=disk.raw bs=1M skip=1 conv=sparse status=none   # the partition starts there
           sudo mkdir -p /mnt/cuts
-          sudo CUTS_DIR=/mnt/cuts python3 ci/cuts.py disk.raw result/record.bin result/journal.txt windows/Journal 120 ${{ matrix.seed }} > cuts.txt 2>&1 || bad=1
+          sudo CUTS_DIR=/mnt/cuts python3 ci/cuts.py disk.raw result/record.bin result/journal.txt windows/Journal 60 ${{ matrix.seed }} > cuts.txt 2>&1 || bad=1
           cat cuts.txt
           bash ci/annotate.sh "$([ -n "${bad:-}" ] && echo error || echo notice)" "power cuts ${{ matrix.seed }}" cuts.txt
           exit ${bad:-0}

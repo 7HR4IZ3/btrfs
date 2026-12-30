@@ -150,17 +150,24 @@ switch ($Scenario) {
     'large' {
         Step 'one large folder' { [More]::LargeFolder("$w\Large", 20000, 240) }
     }
-    'apps' {
+    'copy' {
         $git = 'C:\Program Files\Git'
         Step 'robocopy'         { Copy-Tree $git "$w\Git"; [More]::CompareTree($git, "$w\Git") }
         Step 'copy on the disk' { Copy-Tree "$w\Git" "$w\Git2"; [More]::CompareTree("$w\Git", "$w\Git2") }
         Step 'delete the copy'  { Run cmd /c rd /s /q "$w\Git"; Assert 'gone' (-not (Test-Path "$w\Git")); [More]::Forget("$w\Git\") }
+        Step '7-Zip' {
+            Run 7z a -mx1 "$w\git.7z" "$w\Git2" | Out-Null
+            Run 7z x "-o$w\Unpacked" "$w\git.7z" | Out-Null
+            [More]::CompareTree("$w\Git2", "$w\Unpacked\Git2")
+        }
+    }
+    'git' {
         Run git config --global safe.directory '*'
         Run git config --global core.autocrlf false
         Run git config --global user.name test
         Run git config --global user.email test@example.invalid
         Step 'git: commit' {
-            Copy-Tree "$w\Git2\usr\share" "$w\Repo"
+            Copy-Tree 'C:\Program Files\Git\usr\share' "$w\Repo"
             Run git -C "$w\Repo" init -q
             Run git -C "$w\Repo" add -A
             Run git -C "$w\Repo" commit -qm first
@@ -173,10 +180,9 @@ switch ($Scenario) {
             Run git -C "$w\Clone" fsck --full
             "files=$(@(Run git -C "$w\Clone" ls-files).Count) changed=$(@(Run git -C "$w\Clone" status --porcelain).Count)"
         }
-        Step '7-Zip' {
-            Run 7z a -mx1 "$w\git.7z" "$w\Git2" | Out-Null
-            Run 7z x "-o$w\Unpacked" "$w\git.7z" | Out-Null
-            [More]::CompareTree("$w\Git2", "$w\Unpacked\Git2")
+        Step 'compare' {   # the clone went through git's own packing, and both must hold what was copied
+            "repo: $([More]::CompareTree('C:\Program Files\Git\usr\share', "$w\Repo"))"
+            "clone: $([More]::CompareTree('C:\Program Files\Git\usr\share', "$w\Clone"))"
         }
     }
     'pause' {
