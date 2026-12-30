@@ -36,9 +36,6 @@ static HANDLE stop_event;		/* set to unmount and end */
 static HANDLE record = INVALID_HANDLE_VALUE;	/* for tests: every write and flush, in order */
 static SRWLOCK record_lock = SRWLOCK_INIT;
 
-static bool is_service;
-static SERVICE_STATUS_HANDLE service;
-
 /* ---- errors: WinFsp wants the numbers that Microsoft's C library uses ---- */
 
 static int err_out(long long ret)
@@ -85,26 +82,240 @@ static int do_statx(int fd, const char *path, struct lkl_statx *sx)
 			     LKL_STATX_BASIC_STATS | LKL_STATX_BTIME, sx);
 }
 
-/* Looks in the directory for a name that differs only in case, and copies it over the given one. */
-static bool find_name(const char *dir, char *name, size_t len)
-{
-	struct lkl_linux_dirent64 *de;
-	struct lkl_dir *d;
-	bool found = false;
-	int err;
+/*
+ * Remembers the names in recently used folders. Otherwise, each new file would mean reading its whole folder to see
+ * whether the name is there in another case. Nothing but this program changes the disk, so everything that adds or
+ * removes a name does so while holding names_lock, and updates this.
+ */
+struct name {
+	struct name *next;
+	uint32_t hash;
+	char s[];
+};
 
-	d = lkl_opendir(dir, &err);
-	if (!d)
-		return false;
-	while (!found && (de = lkl_readdir(d))) {
-		if (same_name(de->d_name, name) && strlen(de->d_name) < len) {
-			strcpy(name, de->d_name);
-			found = true;
+struct folder {
+	uint64_t dev, ino;	/* not its path, as symbolic links give it several, and renaming changes it */
+	uint64_t used;		/* 0 if this is free */
+	struct name **buckets;
+	uint32_t size, count;	/* the size is a power of 2 */
+};
+
+#define MAX_FOLDERS 256
+#define MAX_NAMES 1000000
+
+static SRWLOCK names_lock = SRWLOCK_INIT;
+static struct folder folders[MAX_FOLDERS];
+static uint64_t folder_clock, names_total;
+static WCHAR (NTAPI *upcase)(WCHAR);	/* what CompareStringOrdinal uses */
+
+static uint32_t hash_name(const char *s)
+{
+	wchar_t w[256];
+	int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, w, 256);
+	uint32_t h = 2166136261u;
+
+	if (!n) {	/* only matches exactly */
+		for (; *s; s++)
+			h = (h ^ (unsigned char)*s) * 16777619u;
+		return h;
+	}
+	for (int i = 0; i < n; i++)
+		h = (h ^ upcase(w[i])) * 16777619u;
+
+	return h ^ (h >> 15);
+}
+
+static void forget_folder(struct folder *f)
+{
+	for (uint32_t i = 0; i < f->size; i++) {
+		struct name *n = f->buckets[i], *next;
+
+		for (; n; n = next) {
+			next = n->next;
+			free(n);
 		}
 	}
-	lkl_closedir(d);
+	names_total -= f->count;
+	free(f->buckets);
+	memset(f, 0, sizeof(*f));
+}
 
-	return found;
+static struct name **find_in(struct folder *f, const char *s, uint32_t hash, bool exact)
+{
+	struct name **n = &f->buckets[hash & (f->size - 1)];
+
+	for (; *n; n = &(*n)->next)
+		if ((*n)->hash == hash && (exact ? !strcmp((*n)->s, s) : same_name((*n)->s, s)))
+			return n;
+
+	return NULL;
+}
+
+/* Returns false if there is no memory, and then the folder can't be trusted any more. */
+static bool add_name(struct folder *f, const char *s)
+{
+	uint32_t hash = hash_name(s);
+	struct name *n;
+
+	if (f->count >= f->size) {
+		uint32_t size = f->size ? f->size * 2 : 16;
+		struct name **b = calloc(size, sizeof(*b)), *next;
+
+		if (!b)
+			return false;
+		for (uint32_t i = 0; i < f->size; i++) {
+			for (n = f->buckets[i]; n; n = next) {
+				next = n->next;
+				n->next = b[n->hash & (size - 1)];
+				b[n->hash & (size - 1)] = n;
+			}
+		}
+		free(f->buckets);
+		f->buckets = b;
+		f->size = size;
+	}
+	if (find_in(f, s, hash, true))
+		return true;
+
+	n = malloc(sizeof(*n) + strlen(s) + 1);
+	if (!n)
+		return false;
+	strcpy(n->s, s);
+	n->hash = hash;
+	n->next = f->buckets[hash & (f->size - 1)];
+	f->buckets[hash & (f->size - 1)] = n;
+	f->count++;
+	names_total++;
+
+	return true;
+}
+
+/* The folder if it's remembered. Tells the least useful one otherwise, if asked. */
+static struct folder *known_folder(const char *dir, struct lkl_statx *sx, struct folder **oldest)
+{
+	/* unlike do_statx this follows a symbolic link */
+	if (lkl_sys_statx(LKL_AT_FDCWD, dir, 0, LKL_STATX_BASIC_STATS, sx))
+		return NULL;
+	if (oldest)
+		*oldest = &folders[0];
+	for (int i = 0; i < MAX_FOLDERS; i++) {
+		struct folder *f = &folders[i];
+
+		if (f->used && f->ino == sx->stx_ino && f->dev == sx->stx_dev_minor)
+			return f;
+		if (oldest && f->used < (*oldest)->used)
+			*oldest = f;
+	}
+
+	return NULL;
+}
+
+static struct folder *read_folder(const char *dir)
+{
+	struct lkl_linux_dirent64 *de;
+	struct folder *f, *oldest = NULL;
+	struct lkl_statx sx;
+	struct lkl_dir *d;
+	bool ok = true;
+	int err;
+
+	f = known_folder(dir, &sx, &oldest);
+	if (f || !oldest) {
+		if (f)
+			f->used = ++folder_clock;
+		return f;
+	}
+	d = lkl_opendir(dir, &err);
+	if (!d)
+		return NULL;
+
+	f = oldest;
+	forget_folder(f);
+	if (names_total > MAX_NAMES)
+		for (int i = 0; i < MAX_FOLDERS; i++)
+			forget_folder(&folders[i]);
+	f->dev = sx.stx_dev_minor;
+	f->ino = sx.stx_ino;
+	f->used = ++folder_clock;
+	ok = add_name(f, ".");		/* so that it has buckets even if it's empty */
+	while (ok && (de = lkl_readdir(d)))
+		ok = add_name(f, de->d_name);
+	if (lkl_errdir(d))
+		ok = false;
+	lkl_closedir(d);
+	if (!ok) {
+		forget_folder(f);
+		return NULL;
+	}
+
+	return f;
+}
+
+/* Looks in the directory for a name that differs only in case, and copies it over the given one. */
+static int find_name(const char *dir, char *name, size_t len, bool *found)
+{
+	struct folder *f;
+	struct name **n;
+	int ret = 0;
+
+	*found = false;
+	AcquireSRWLockExclusive(&names_lock);
+	f = read_folder(dir);
+	if (!f) {
+		struct lkl_statx sx;
+
+		/* it may be missing or not be a folder, but not being able to read it is no reason to say a name is free */
+		ret = lkl_sys_statx(LKL_AT_FDCWD, dir, 0, LKL_STATX_BASIC_STATS, &sx);
+		if (ret == -LKL_ENOENT || ret == -LKL_ENOTDIR || (!ret && (sx.stx_mode & 0170000) != 0040000))
+			ret = 0;
+		else if (!ret)
+			ret = -LKL_EIO;
+	} else {
+		n = find_in(f, name, hash_name(name), false);
+		if (n && strlen((*n)->s) < len) {
+			strcpy(name, (*n)->s);
+			*found = true;
+		}
+	}
+	ReleaseSRWLockExclusive(&names_lock);
+
+	return ret;
+}
+
+/* Call this with names_lock held, after a name was added or removed. */
+static void name_changed(const char *p, bool added)
+{
+	struct lkl_statx sx;
+	struct folder *f;
+	char dir[PATH_LEN];
+	char *slash;
+
+	strcpy(dir, p);
+	slash = strrchr(dir, '/');
+	*slash = 0;
+	sx.stx_ino = 0;
+	f = known_folder(dir, &sx, NULL);
+	if (!f) {
+		/* can't tell which folder it was, so nothing can be trusted */
+		if (!sx.stx_ino)
+			for (int i = 0; i < MAX_FOLDERS; i++)
+				forget_folder(&folders[i]);
+		return;
+	}
+	if (added) {
+		if (!add_name(f, slash + 1))
+			forget_folder(f);
+	} else {
+		struct name **n = find_in(f, slash + 1, hash_name(slash + 1), true), *gone;
+
+		if (n) {
+			gone = *n;
+			*n = gone->next;
+			free(gone);
+			f->count--;
+			names_total--;
+		}
+	}
 }
 
 /*
@@ -116,6 +327,8 @@ static int resolve(const char *path, char *out)
 	struct lkl_statx sx;
 	char name[1024];
 	size_t len = base_len;
+	bool found;
+	int err;
 
 	if (base_len + strlen(path) >= PATH_LEN)
 		return -LKL_ENAMETOOLONG;
@@ -146,7 +359,10 @@ static int resolve(const char *path, char *out)
 		strcpy(out + len + 1, name);
 		if (do_statx(LKL_AT_FDCWD, out, &sx) == -LKL_ENOENT) {
 			out[len] = 0;
-			if (!find_name(out, name, sizeof(name))) {
+			err = find_name(out, name, sizeof(name), &found);
+			if (err)
+				return err;
+			if (!found) {
 				/* the rest doesn't exist */
 				if (len + 1 + strlen(name) + strlen(path) >= PATH_LEN)
 					return -LKL_ENAMETOOLONG;
@@ -315,7 +531,11 @@ static int op_create(const char *path, fuse_mode_t mode, struct fuse_file_info *
 	int fd;
 	RESOLVE(path, p);
 
+	AcquireSRWLockExclusive(&names_lock);
 	fd = lkl_sys_open(p, LKL_O_RDWR | LKL_O_CREAT | LKL_O_EXCL | LKL_O_NOFOLLOW, 0644);
+	if (fd >= 0)
+		name_changed(p, true);
+	ReleaseSRWLockExclusive(&names_lock);
 	if (fd < 0)
 		return err_out(fd);
 	give_to_parent_owner(p);
@@ -418,7 +638,11 @@ static int op_mkdir(const char *path, fuse_mode_t mode)
 	int ret;
 	RESOLVE(path, p);
 
+	AcquireSRWLockExclusive(&names_lock);
 	ret = lkl_sys_mkdir(p, 0755);
+	if (!ret)
+		name_changed(p, true);
+	ReleaseSRWLockExclusive(&names_lock);
 	if (!ret)
 		give_to_parent_owner(p);
 
@@ -427,20 +651,41 @@ static int op_mkdir(const char *path, fuse_mode_t mode)
 
 static int op_unlink(const char *path)
 {
+	int ret;
 	RESOLVE(path, p);
 
-	return err_out(lkl_sys_unlink(p));
+	AcquireSRWLockExclusive(&names_lock);
+	ret = lkl_sys_unlink(p);
+	if (!ret)
+		name_changed(p, false);
+	ReleaseSRWLockExclusive(&names_lock);
+
+	return err_out(ret);
 }
 
 static int op_rmdir(const char *path)
 {
+	struct lkl_statx sx;
+	struct folder *f;
+	int ret;
 	RESOLVE(path, p);
 
-	return err_out(lkl_sys_rmdir(p));
+	AcquireSRWLockExclusive(&names_lock);
+	f = known_folder(p, &sx, NULL);
+	ret = lkl_sys_rmdir(p);
+	if (!ret) {
+		if (f)
+			forget_folder(f);
+		name_changed(p, false);
+	}
+	ReleaseSRWLockExclusive(&names_lock);
+
+	return err_out(ret);
 }
 
 static int op_rename(const char *from, const char *to)
 {
+	int ret;
 	RESOLVE(from, a);
 	RESOLVE(to, b);
 
@@ -454,7 +699,15 @@ static int op_rename(const char *from, const char *to)
 		strcpy(last, given);
 	}
 
-	return err_out(lkl_sys_renameat2(LKL_AT_FDCWD, a, LKL_AT_FDCWD, b, 0));
+	AcquireSRWLockExclusive(&names_lock);
+	ret = lkl_sys_renameat2(LKL_AT_FDCWD, a, LKL_AT_FDCWD, b, 0);
+	if (!ret && strcmp(a, b)) {
+		name_changed(a, false);
+		name_changed(b, true);
+	}
+	ReleaseSRWLockExclusive(&names_lock);
+
+	return err_out(ret);
 }
 
 static int op_symlink(const char *target, const char *path)
@@ -462,7 +715,11 @@ static int op_symlink(const char *target, const char *path)
 	int ret;
 	RESOLVE(path, p);
 
+	AcquireSRWLockExclusive(&names_lock);
 	ret = lkl_sys_symlink(target, p);
+	if (!ret)
+		name_changed(p, true);
+	ReleaseSRWLockExclusive(&names_lock);
 	if (!ret)
 		give_to_parent_owner(p);
 
@@ -704,23 +961,6 @@ static DWORD WINAPI follow_clock(void *unused)
 	return 0;
 }
 
-static void service_status(DWORD state, DWORD error)
-{
-	static volatile LONG checkpoint;
-	bool pending = state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING;
-	SERVICE_STATUS st = {
-		.dwServiceType = SERVICE_WIN32_OWN_PROCESS,
-		.dwCurrentState = state,
-		.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN : 0,
-		.dwWin32ExitCode = error,
-		.dwCheckPoint = pending ? InterlockedIncrement(&checkpoint) : 0,
-		.dwWaitHint = pending ? 120000 : 0,
-	};
-
-	if (is_service)
-		SetServiceStatus(service, &st);
-}
-
 static DWORD WINAPI wait_for_stop(void *event)
 {
 	WaitForSingleObject(event, INFINITE);
@@ -860,6 +1100,8 @@ static int run(int argc, char **argv)
 	}
 	if (stop ? !drive : (!path || (!drive && !test)))
 		return usage();
+	if (drive && (!isalpha((unsigned char)drive[0]) || strcmp(drive + 1, ":")))
+		return usage();
 
 	if (!test) {
 		event_name(name, sizeof(name), drive);
@@ -887,6 +1129,9 @@ static int run(int argc, char **argv)
 	if (disk.handle == INVALID_HANDLE_VALUE)
 		return 1;
 
+	upcase = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlUpcaseUnicodeChar");
+	if (!upcase)
+		return 1;
 	ret = lkl_init(&lkl_host_ops);
 	if (ret < 0) {
 		fprintf(stderr, "can't set up LKL: %s\n", lkl_strerror(ret));
@@ -905,12 +1150,19 @@ static int run(int argc, char **argv)
 	if (!test) {
 		struct fuse_args args = FUSE_ARGS_INIT(0, NULL);
 		struct fuse_chan *ch;
+		/*
+		 * Written like this, Windows' Mount Manager knows the drive. Without that, programs can't ask for the full
+		 * path of a file, which git and others do. It needs administrator rights, as does opening the partition.
+		 */
+		char where[] = "\\\\.\\X:";
+
+		where[4] = toupper((unsigned char)drive[0]);
 
 		fuse_opt_add_arg(&args, "linuxbtrfs");
 		/* whoever starts this may do anything with the files, as with a USB stick */
 		fuse_opt_add_arg(&args, "-ouid=-1,gid=-1,umask=000,rellinks,dothidden");
 		fuse_opt_add_arg(&args, "-oExactFileSystemName=btrfs,SectorSize=512,SectorsPerAllocationUnit=8");
-		ch = fuse_mount(drive, &args);
+		ch = fuse_mount(where, &args);
 		the_fuse = ch ? fuse_new(ch, &args, &ops, sizeof(ops), NULL) : NULL;
 		if (!the_fuse) {
 			fprintf(stderr, "can't make the drive %s\n", drive);
@@ -919,13 +1171,11 @@ static int run(int argc, char **argv)
 			CloseHandle(CreateThread(NULL, 0, wait_for_stop, event, 0, NULL));
 			clock = CreateThread(NULL, 0, follow_clock, NULL, 0, NULL);
 			printf("starting drive %s\n", drive);
-			service_status(SERVICE_RUNNING, 0);
 			if (fuse_loop_mt(the_fuse)) {
 				fprintf(stderr, "WinFsp stopped with an error\n");
 				ret = 1;
 			}
-			service_status(SERVICE_STOP_PENDING, 0);
-			fuse_unmount(drive, ch);
+			fuse_unmount(where, ch);
 			SetEvent(event);
 			if (clock)
 				WaitForSingleObject(clock, INFINITE);	/* it must not call Linux after that has ended */
@@ -945,10 +1195,33 @@ static int run(int argc, char **argv)
 	return ret;
 }
 
-/* ---- running as a Windows service ---- */
+/*
+ * ---- running as a Windows service ----
+ *
+ * WinFsp wants to be the one that talks to Windows about services, but doesn't ask for time when Windows shuts down.
+ * So the service only starts this program again without --service, and asks it to stop when Windows says so.
+ */
 
 static int main_argc;
 static char **main_argv;
+static SERVICE_STATUS_HANDLE service;
+static HANDLE service_stop;
+
+static void service_status(DWORD state, DWORD error)
+{
+	static volatile LONG checkpoint;
+	bool pending = state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING;
+	SERVICE_STATUS st = {
+		.dwServiceType = SERVICE_WIN32_OWN_PROCESS,
+		.dwCurrentState = state,
+		.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN : 0,
+		.dwWin32ExitCode = error,
+		.dwCheckPoint = pending ? InterlockedIncrement(&checkpoint) : 0,
+		.dwWaitHint = pending ? 120000 : 0,
+	};
+
+	SetServiceStatus(service, &st);
+}
 
 static DWORD WINAPI service_control(DWORD control, DWORD type, void *data, void *context)
 {
@@ -957,8 +1230,7 @@ static DWORD WINAPI service_control(DWORD control, DWORD type, void *data, void 
 	case SERVICE_CONTROL_PRESHUTDOWN:
 		printf(control == SERVICE_CONTROL_STOP ? "service: stopping\n" : "service: Windows is shutting down\n");
 		service_status(SERVICE_STOP_PENDING, 0);
-		if (stop_event)
-			SetEvent(stop_event);
+		SetEvent(service_stop);
 		return NO_ERROR;
 	case SERVICE_CONTROL_INTERROGATE:
 		return NO_ERROR;
@@ -982,18 +1254,78 @@ static void ask_for_time(const char *name)
 		CloseServiceHandle(scm);
 }
 
+static HANDLE start_child(void)
+{
+	STARTUPINFOA si = { .cb = sizeof(si) };
+	PROCESS_INFORMATION pi;
+	char exe[MAX_PATH], line[8192];
+	int n;
+
+	if (!GetModuleFileNameA(NULL, exe, sizeof(exe)))
+		return NULL;
+	n = snprintf(line, sizeof(line), "\"%s\"", exe);
+	for (int i = 1; i < main_argc && n < (int)sizeof(line); i++)
+		if (strcmp(main_argv[i], "--service"))
+			n += snprintf(line + n, sizeof(line) - n, " \"%s\"", main_argv[i]);
+	if (n >= (int)sizeof(line) || !CreateProcessA(exe, line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+		return NULL;
+	CloseHandle(pi.hThread);
+
+	return pi.hProcess;
+}
+
 static VOID WINAPI service_main(DWORD argc, char **argv)
 {
-	int ret;
+	const char *drive = main_argv[main_argc - 1];
+	char name[64], root[] = "X:\\", fs[32];
+	bool running = false, stopping = false;
+	DWORD code = 1;
+	HANDLE child;
 
+	service_stop = CreateEventA(NULL, TRUE, FALSE, NULL);
 	service = RegisterServiceCtrlHandlerExA(argv[0], service_control, NULL);
 	if (!service)
 		return;
-	is_service = true;
 	service_status(SERVICE_START_PENDING, 0);
 	ask_for_time(argv[0]);
-	ret = run(main_argc, main_argv);
-	service_status(SERVICE_STOPPED, ret ? ERROR_GEN_FAILURE : 0);
+
+	root[0] = drive[0];
+	event_name(name, sizeof(name), drive);
+	child = start_child();
+	if (!child)
+		fprintf(stderr, "service: can't start the program: error %lu\n", GetLastError());
+
+	while (child) {
+		HANDLE wait[2] = { child, service_stop };
+		DWORD w = WaitForMultipleObjects(stopping ? 1 : 2, wait, FALSE, running && !stopping ? INFINITE : 250);
+
+		if (w == WAIT_OBJECT_0) {
+			GetExitCodeProcess(child, &code);
+			if (code || !stopping)
+				fprintf(stderr, "service: the program ended with code %lx\n", code);
+			break;
+		}
+		if (w == WAIT_OBJECT_0 + 1) {
+			HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, name);
+
+			if (event) {
+				SetEvent(event);
+				CloseHandle(event);
+				stopping = true;
+			} else {
+				Sleep(100);
+			}
+		}
+		if (!running && !stopping && GetVolumeInformationA(root, NULL, 0, NULL, NULL, NULL, fs, sizeof(fs)) &&
+		    !strcmp(fs, "btrfs")) {
+			running = true;
+			service_status(SERVICE_RUNNING, 0);
+		} else if (!running || stopping) {
+			service_status(stopping ? SERVICE_STOP_PENDING : SERVICE_START_PENDING, 0);
+		}
+	}
+	/* ending on its own is a failure too */
+	service_status(SERVICE_STOPPED, code || !stopping ? ERROR_GEN_FAILURE : 0);
 }
 
 int main(int argc, char **argv)
@@ -1020,6 +1352,8 @@ int main(int argc, char **argv)
 	if (!as_service)
 		return run(argc, argv);
 
+	if (argc < 4)
+		return usage();
 	main_argc = argc;
 	main_argv = argv;
 	if (!StartServiceCtrlDispatcherA(table)) {

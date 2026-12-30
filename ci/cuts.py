@@ -15,6 +15,8 @@ count = int(count)
 rnd = random.Random(int(seed))
 tmp = tempfile.mkdtemp(dir=os.environ.get('CUTS_DIR'))
 SUPER = 65536
+NOISE = 'unable to release extent buffer'   # ignored only if the untouched disk gives it too
+noisy = False
 mounting = threading.Lock()
 
 
@@ -124,7 +126,7 @@ def check(image, position):
                 if code:
                     problems.append('umount: ' + out.strip())
             log = [l for l in sh('dmesg')[1].splitlines() if 'BTRFS' in l and any(w in l for w in ('error', 'critical', 'warning', 'forced'))]
-            problems += log[:4]
+            problems += [l for l in log if not (NOISE in l and noisy)][:4]
             os.rmdir(mnt)
         code, out = sh('btrfs', 'check', '--check-data-csum', image)
         if code:
@@ -135,6 +137,21 @@ def check(image, position):
         os.unlink(image)
     return problems, seen
 
+
+def untouched():
+    """Mounts the disk that Windows never saw, and returns what Linux says about that."""
+    mnt = tempfile.mkdtemp(dir=tmp)
+    sh('cp', '--sparse=always', disk, f'{tmp}/untouched.raw')
+    sh('dmesg', '-C')
+    code, out = sh('mount', '-o', 'loop', f'{tmp}/untouched.raw', mnt)
+    assert not code, out
+    sh('find', mnt, '-type', 'f', '-exec', 'cat', '{}', '+')
+    sh('umount', mnt)
+    os.unlink(f'{tmp}/untouched.raw')
+    return sh('dmesg')[1]
+
+
+noisy = NOISE in untouched()
 
 # ---- the cuts: half of them anywhere, half around the moment a superblock is written
 near = [i for i in supers if i > first]
@@ -176,7 +193,7 @@ for n, cut in enumerate(cuts):
     os.close(fd)
     jobs.append((f'cut {n} at event {cut}, {how} {len(pending)} unflushed writes', submit(image, ends[cut])))
 
-bad, seen, unflushed = 0, Counter(), 0
+bad, seen, unflushed, details = 0, Counter(), 0, []
 for what, job in jobs:
     problems, s = job.result()
     seen += s
@@ -184,9 +201,8 @@ for what, job in jobs:
     if problems:
         bad += 1
         if bad <= 6:
-            print(f'BAD {what}')
-            for p in problems:
-                print('   ', p[:400])
+            details.append(f'BAD {what}')
+            details += ['    ' + p[:400] for p in problems]
 print(f'cuts={len(jobs)} bad={bad} with_unflushed_writes={unflushed} checked: ' + ', '.join(f'{v} {k}' for k, v in seen.items())
       + f' ({time.time() - started:.0f} s)')
 
@@ -205,4 +221,5 @@ for n in range(6):
     control.append(submit(image, ends[cut]))
 caught = sum(bool(c.result()[0]) for c in control)
 print(f'control: noticed {caught} of {len(control)} disks that ignored flushes')
+print('\n'.join(details))
 sys.exit(1 if bad or caught < 4 else 0)

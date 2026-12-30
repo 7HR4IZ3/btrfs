@@ -81,6 +81,22 @@ Step 'basics' {
     Assert 'other alphabets'   ([IO.File]::Exists("$w\GRÖSSE 日本.txt") -or [IO.File]::Exists("$w\GRÖßE 日本.txt"))
     [IO.File]::SetLastWriteTimeUtc("$w\hello.txt", [datetime]'2020-02-03T04:05:06Z')
     Assert 'keeps times'       ([IO.File]::GetLastWriteTimeUtc("$w\hello.txt") -eq ([datetime]'2020-02-03T04:05:06Z').ToUniversalTime())
+    # names it remembers must follow what happens to the folder
+    New-Item "$w\Names\Sub" -ItemType Directory | Out-Null
+    Assert 'missing'           (-not [IO.File]::Exists("$w\Names\ONE.TXT"))
+    [IO.File]::WriteAllText("$w\Names\One.txt", '1')
+    Assert 'new file'          ([IO.File]::ReadAllText("$w\Names\ONE.TXT") -ceq '1')
+    [IO.File]::Move("$w\Names\One.txt", "$w\Names\Sub\Two.txt")
+    Assert 'moved away'        (-not [IO.File]::Exists("$w\Names\ONE.TXT"))
+    Assert 'moved here'        ([IO.File]::ReadAllText("$w\NAMES\SUB\TWO.TXT") -ceq '1')
+    [IO.Directory]::Move("$w\Names\Sub", "$w\Names\Other")
+    Assert 'folder renamed'    ([IO.File]::ReadAllText("$w\NAMES\OTHER\TWO.TXT") -ceq '1' -and -not [IO.Directory]::Exists("$w\Names\SUB"))
+    [IO.File]::Delete("$w\Names\Other\TWO.txt")
+    Assert 'deleted'           (-not [IO.File]::Exists("$w\Names\Other\TWO.TXT"))
+    [IO.Directory]::Delete("$w\Names\Other")
+    New-Item "$w\Names\Other" -ItemType Directory | Out-Null
+    [IO.File]::WriteAllText("$w\Names\Other\three.txt", '3')
+    Assert 'folder made again' ([IO.File]::ReadAllText("$w\Names\OTHER\THREE.TXT") -ceq '3' -and @(Get-ChildItem "$w\Names" -Recurse).Count -eq 2)
     $v = [IO.DriveInfo]::new('R')
     "format=$($v.DriveFormat) free_mb=$([math]::Round($v.AvailableFreeSpace / 1MB)) of $([math]::Round($v.TotalSize / 1MB))"
 }
