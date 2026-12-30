@@ -17,14 +17,13 @@ $all = 1..$Workers | ForEach-Object -ThrottleLimit $Workers -Parallel {
     for ($n = 1; (Get-Date) -lt $until; $n++) {
         $log = "$dir\$id-$n"
         $t = [Diagnostics.Stopwatch]::StartNew()
-        $exe = if ($n % 4 -lt 2 -and (Test-Path "$using:Program\old.exe")) { 'old' } else { 'linuxbtrfs' }
         # half of them with little memory, as the time to give it back differs
-        $p = Start-Process "$using:Program\$exe.exe" -ArgumentList '--test', "--mem=$(if ($n % 2) { 512 } else { 128 })", $image `
+        $p = Start-Process "$using:Program\linuxbtrfs.exe" -ArgumentList '--test', "--mem=$(if ($n % 2) { 512 } else { 128 })", $image `
             -PassThru -NoNewWindow -RedirectStandardOutput "$log.txt" -RedirectStandardError "$log.err"
         $null = $p.Handle
         if ($p.WaitForExit(40000)) { $p.WaitForExit(); $code = $p.ExitCode } else { $p.Kill(); $code = 'hung' }
         $clean = [bool](Select-String -Path "$log.txt" -SimpleMatch 'unmounted cleanly' -Quiet)
-        [pscustomobject]@{ Log = $log; Code = $code; Clean = $clean; Ms = $t.ElapsedMilliseconds; Kind = "$exe, $(if ($n % 2) { 512 } else { 128 }) MB"
+        [pscustomobject]@{ Log = $log; Code = $code; Clean = $clean; Ms = $t.ElapsedMilliseconds; Kind = "$(if ($n -eq 1) { 'first, ' })$(if ($n % 2) { 512 } else { 128 }) MB"
             Text = @(Get-Content "$log.txt" | Where-Object { $_ -match ' after \d+ ms, |reboot: ' }) }
         if ($code -eq 0 -and $clean) { Remove-Item "$log.*" -ErrorAction Ignore }
     }
@@ -39,7 +38,7 @@ $kinds = $all | Group-Object Kind | Sort-Object Name | ForEach-Object {
     "$($_.Name): runs=$($s.Count) middle=$($s[[int][math]::Floor($s.Count / 2)]) ms, 90%=$($s[[int][math]::Floor($s.Count * 0.9)]) ms, slowest=$($s[-1]) ms, over 5 s=$(@($s | Where-Object { $_ -gt 5000 }).Count)"
 }
 Write-Annotation $(if ($bad) { 'error' } else { 'notice' }) 'restarts' (@($summary) + @($codes) + @($kinds))
-$new = @($all | Where-Object Kind -like 'linuxbtrfs*' | Sort-Object Ms)
+$new = @($all | Sort-Object Ms)
 Write-Annotation notice 'restarts, middle and slowest' @(foreach ($r in @($new[[int][math]::Floor($new.Count / 2)]) + @($new | Select-Object -Last 3)) { "--- $($r.Kind): $($r.Ms) ms"; $r.Text })
 
 foreach ($b in $bad | Select-Object -First 3) {

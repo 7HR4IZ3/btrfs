@@ -1702,6 +1702,9 @@ static int run(int argc, char **argv)
 	}
 	CloseHandle(disk.handle);
 	reached("disk closed");
+	fflush(stdout);
+	/* unbuffered, printf gives Windows one character at a time, and each of them can take 15 ms */
+	setvbuf(stdout, NULL, _IOFBF, 1 << 14);
 	printf("folders: %lld answers from memory, %lld checked, %lld wrong\n", known_used, known_checked, known_wrong);
 	for (size_t i = 0; i < sizeof(timings) / sizeof(*timings); i++)
 		print_timing(timings[i]);
@@ -1709,6 +1712,7 @@ static int run(int argc, char **argv)
 		print_timing(&time_disk[i]);
 	reached("printed");
 	printf("%s\n", ret ? "stopped with errors" : "unmounted cleanly");
+	fflush(stdout);
 
 	return ret;
 }
