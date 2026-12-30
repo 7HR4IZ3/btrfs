@@ -28,7 +28,6 @@
 
 static char base[32];			/* where Linux has the filesystem mounted */
 static size_t base_len;
-static volatile LONG fd_open[MAX_FDS];	/* so that all can be closed before unmounting */
 static struct fuse *the_fuse;
 static volatile LONG flushes;
 static HANDLE stop_event;		/* set to unmount and end */
@@ -443,14 +442,21 @@ static int op_getattr(const char *path, struct fuse_stat *st)
 	return err_out(ret);
 }
 
+static int use_fd(uint64_t fh);
+static void done_fd(uint64_t fh);
+
 static int op_fgetattr(const char *path, struct fuse_stat *st, struct fuse_file_info *fi)
 {
 	struct lkl_statx sx;
-	int ret;
+	int ret, fd;
 
 	if (fi->fh == NO_HANDLE)
 		return op_getattr(path, st);
-	ret = do_statx(fi->fh, "", &sx);
+	fd = use_fd(fi->fh);
+	if (fd < 0)
+		return err_out(fd);
+	ret = do_statx(fd, "", &sx);
+	done_fd(fi->fh);
 	if (!ret)
 		fill_stat(&sx, st);
 
@@ -514,16 +520,162 @@ static void give_to_parent_owner(const char *p)
 		lkl_sys_fchownat(LKL_AT_FDCWD, p, sx.stx_uid, sx.stx_gid, LKL_AT_SYMLINK_NOFOLLOW);
 }
 
-static int keep_fd(int fd, struct fuse_file_info *fi)
+/*
+ * Windows keeps a file that a program mapped into memory open for as long as it has memory to spare, so there can be
+ * very many. Those that aren't in use are closed when there are too many, and opened again by their handle, which
+ * stays valid when they are renamed.
+ */
+struct open_file {
+	bool open, writable;
+	int fd;			/* -1 when put aside */
+	int users;		/* operations that are using fd now */
+	uint32_t next_free;
+	struct { uint32_t size; int type; unsigned char data[64]; } handle;	/* struct file_handle */
+};
+
+#define MAX_FILES (1 << 20)
+#define NR_NAME_TO_HANDLE_AT 264	/* LKL's headers leave these two out */
+#define NR_OPEN_BY_HANDLE_AT 265
+
+static SRWLOCK files_lock = SRWLOCK_INIT;
+static struct open_file *files[MAX_FILES];
+static uint32_t files_count, first_free = MAX_FILES, files_hand;
+static int fds_open, fds_wanted = 8192, root_fd = -1;
+static long files_put_aside, files_reopened;
+
+/* Call this with files_lock held. */
+static bool put_aside(struct open_file *f)
 {
-	if (fd >= MAX_FDS) {
+	struct lkl_statx sx;
+	int mount_id, ret;
+
+	if (root_fd < 0)
+		return false;
+	/* one that is deleted can't be opened again */
+	if (do_statx(f->fd, "", &sx) || !sx.stx_nlink)
+		return false;
+	f->handle.size = sizeof(f->handle.data);
+	lkl_long_t p[6] = { f->fd, (lkl_long_t)"", (lkl_long_t)&f->handle, (lkl_long_t)&mount_id, LKL_AT_EMPTY_PATH };
+	ret = lkl_syscall(NR_NAME_TO_HANDLE_AT, p);
+	if (ret) {
+		if (ret == -LKL_ENOSYS || ret == -LKL_EOPNOTSUPP) {	/* never going to work */
+			fprintf(stderr, "can't put files aside: %s\n", lkl_strerror(ret));
+			fds_wanted = INT_MAX;
+		}
+		return false;
+	}
+	lkl_sys_close(f->fd);
+	f->fd = -1;
+	fds_open--;
+	files_put_aside++;
+
+	return true;
+}
+
+static void put_some_aside(void)
+{
+	for (uint32_t i = 0; i < files_count && fds_open > fds_wanted - fds_wanted / 32; i++) {
+		struct open_file *f = files[files_hand++ % files_count];
+
+		if (f->open && !f->users && f->fd >= 0)
+			put_aside(f);
+	}
+}
+
+static int keep_fd(int fd, bool writable, struct fuse_file_info *fi)
+{
+	struct open_file *f = NULL;
+	uint32_t n;
+
+	AcquireSRWLockExclusive(&files_lock);
+	n = first_free;
+	if (n < MAX_FILES) {
+		f = files[n];
+		first_free = f->next_free;
+	} else if (files_count < MAX_FILES) {
+		f = malloc(sizeof(*f));
+		if (f) {
+			n = files_count++;
+			files[n] = f;
+		}
+	}
+	if (f) {
+		memset(f, 0, sizeof(*f));
+		f->open = true;
+		f->writable = writable;
+		f->fd = fd;
+		fi->fh = n;
+		if (++fds_open > fds_wanted)
+			put_some_aside();
+	}
+	ReleaseSRWLockExclusive(&files_lock);
+	if (!f) {
 		lkl_sys_close(fd);
 		return err_out(-LKL_EMFILE);
 	}
-	InterlockedExchange(&fd_open[fd], 1);
-	fi->fh = fd;
 
 	return 0;
+}
+
+/* Returns the file descriptor, or an error. Call done_fd after using it. */
+static int use_fd(uint64_t fh)
+{
+	struct open_file *f;
+	int fd = -LKL_EBADF;
+
+	AcquireSRWLockExclusive(&files_lock);
+	f = fh < files_count ? files[fh] : NULL;
+	if (f && f->open) {
+		if (f->fd < 0) {
+			lkl_long_t p[6] = { root_fd, (lkl_long_t)&f->handle, f->writable ? LKL_O_RDWR : LKL_O_RDONLY };
+
+			fd = lkl_syscall(NR_OPEN_BY_HANDLE_AT, p);
+			if (fd >= 0) {
+				f->fd = fd;
+				files_reopened++;
+				f->users++;	/* so that it isn't the one put aside */
+				if (++fds_open > fds_wanted)
+					put_some_aside();
+				f->users--;
+			}
+		}
+		if (f->fd >= 0) {
+			fd = f->fd;
+			f->users++;
+		}
+	}
+	ReleaseSRWLockExclusive(&files_lock);
+
+	return fd;
+}
+
+static void done_fd(uint64_t fh)
+{
+	AcquireSRWLockExclusive(&files_lock);
+	files[fh]->users--;
+	ReleaseSRWLockExclusive(&files_lock);
+}
+
+static int close_file(uint64_t fh)
+{
+	struct open_file *f;
+	int ret = 0, fd = -1;
+
+	AcquireSRWLockExclusive(&files_lock);
+	f = fh < files_count ? files[fh] : NULL;
+	if (f && f->open) {
+		f->open = false;
+		f->next_free = first_free;
+		first_free = fh;
+		fd = f->fd;
+		if (fd >= 0)
+			fds_open--;
+	}
+	ReleaseSRWLockExclusive(&files_lock);
+	if (fd >= 0)
+		ret = lkl_sys_close(fd);
+
+	return ret;
 }
 
 static int op_create(const char *path, fuse_mode_t mode, struct fuse_file_info *fi)
@@ -540,7 +692,7 @@ static int op_create(const char *path, fuse_mode_t mode, struct fuse_file_info *
 		return err_out(fd);
 	give_to_parent_owner(p);
 
-	return keep_fd(fd, fi);
+	return keep_fd(fd, true, fi);
 }
 
 static int op_open(const char *path, struct fuse_file_info *fi)
@@ -560,57 +712,65 @@ static int op_open(const char *path, struct fuse_file_info *fi)
 	if (fd < 0)
 		return err_out(fd);
 
-	return keep_fd(fd, fi);
+	return keep_fd(fd, fi->flags & 3, fi);
 }
 
 static int op_release(const char *path, struct fuse_file_info *fi)
 {
-	if (fi->fh == NO_HANDLE || !InterlockedExchange(&fd_open[fi->fh], 0))
-		return 0;
-
-	return err_out(lkl_sys_close(fi->fh));
+	return fi->fh == NO_HANDLE ? 0 : err_out(close_file(fi->fh));
 }
 
 static int op_read(const char *path, char *buf, size_t size, fuse_off_t off, struct fuse_file_info *fi)
 {
 	size_t done = 0;
+	long long ret = 1;
+	int fd = use_fd(fi->fh);
 
-	while (done < size) {
-		long long ret = lkl_sys_pread64(fi->fh, buf + done, size - done, off + done);
-
-		if (ret < 0)
-			return err_out(ret);
-		if (!ret)
-			break;
-		done += ret;
+	if (fd < 0)
+		return err_out(fd);
+	while (done < size && ret > 0) {
+		ret = lkl_sys_pread64(fd, buf + done, size - done, off + done);
+		if (ret > 0)
+			done += ret;
 	}
+	done_fd(fi->fh);
 
-	return done;
+	return ret < 0 ? err_out(ret) : (int)done;
 }
 
 static int op_write(const char *path, const char *buf, size_t size, fuse_off_t off, struct fuse_file_info *fi)
 {
 	size_t done = 0;
+	long long ret = 1;
+	int fd = use_fd(fi->fh);
 
-	while (done < size) {
-		long long ret = lkl_sys_pwrite64(fi->fh, buf + done, size - done, off + done);
-
-		if (ret < 0)
-			return err_out(ret);	/* a partly failed write counts as failed */
-		if (!ret)
-			return err_out(-LKL_EIO);
-		done += ret;
+	if (fd < 0)
+		return err_out(fd);
+	while (done < size && ret > 0) {
+		ret = lkl_sys_pwrite64(fd, buf + done, size - done, off + done);
+		if (ret > 0)
+			done += ret;
+		else if (!ret)
+			ret = -LKL_EIO;
 	}
+	done_fd(fi->fh);
 
-	return done;
+	return ret < 0 ? err_out(ret) : (int)done;	/* a partly failed write counts as failed */
 }
 
 static int op_fsync(const char *path, int datasync, struct fuse_file_info *fi)
 {
+	int ret, fd;
+
 	if (fi->fh == NO_HANDLE)
 		return 0;
+	fd = use_fd(fi->fh);
+	if (fd < 0)
+		return err_out(fd);
+	ret = datasync ? lkl_sys_fdatasync(fd) : lkl_sys_fsync(fd);
+	done_fd(fi->fh);
 
-	return err_out(datasync ? lkl_sys_fdatasync(fi->fh) : lkl_sys_fsync(fi->fh));
+	return err_out(ret);
 }
 
 static int op_truncate(const char *path, fuse_off_t size)
@@ -622,10 +782,15 @@ static int op_truncate(const char *path, fuse_off_t size)
 
 static int op_ftruncate(const char *path, fuse_off_t size, struct fuse_file_info *fi)
 {
-	int ret = -LKL_EINVAL;
+	int ret = -LKL_EINVAL, fd;
 
-	if (fi->fh != NO_HANDLE)
-		ret = lkl_sys_ftruncate(fi->fh, size);
+	if (fi->fh != NO_HANDLE) {
+		fd = use_fd(fi->fh);
+		if (fd < 0)
+			return err_out(fd);
+		ret = lkl_sys_ftruncate(fd, size);
+		done_fd(fi->fh);
+	}
 	/* Windows can replace a file through a handle that only reads, and Linux can't */
 	if (ret == -LKL_EINVAL || ret == -LKL_EBADF)
 		return op_truncate(path, size);
@@ -998,6 +1163,7 @@ static int start_linux(int mem, int disk_id, bool ro, const char *opts)
 		return -1;
 	}
 	base_len = strlen(base);
+	root_fd = lkl_sys_open(base, LKL_O_RDONLY, 0);
 
 	return 0;
 }
@@ -1007,14 +1173,16 @@ static int stop_linux(int disk_id)
 	long long ret;
 	int left = 0;
 
-	for (int i = 0; i < MAX_FDS; i++) {
-		if (InterlockedExchange(&fd_open[i], 0)) {
-			lkl_sys_close(i);
+	for (uint32_t i = 0; i < files_count; i++) {
+		if (files[i]->open) {
+			close_file(i);
 			left++;
 		}
 	}
-	if (left)
-		printf("closed %d files that were still open\n", left);
+	if (left || files_put_aside)
+		printf("closed %d files that were still open. Before, %ld were put aside, and %ld opened again\n",
+		       left, files_put_aside, files_reopened);
+	lkl_sys_close(root_fd);
 
 	lkl_sys_sync();
 	ret = lkl_umount_dev(disk_id, 0, 0, 30000);
@@ -1069,6 +1237,7 @@ static int usage(void)
 		"  --ro        read-only\n"
 		"  --mem=N     memory for Linux in MB (default 512)\n"
 		"  --opts=X    btrfs mount options, such as compress=zstd\n"
+		"  --files=N   how many files to keep open in Linux (default 8192)\n"
 		"  --test      mount and unmount again, without making a drive\n"
 		"  --log=X     write messages to this file\n"
 		"  --service   set by a Windows service that runs this, so that Windows unmounts it when shutting down\n"
@@ -1091,6 +1260,7 @@ static int run(int argc, char **argv)
 		else if (!strcmp(argv[i], "--stop")) stop = true;
 		else if (!strncmp(argv[i], "--mem=", 6)) mem = atoi(argv[i] + 6);
 		else if (!strncmp(argv[i], "--opts=", 7)) opts = argv[i] + 7;
+		else if (!strncmp(argv[i], "--files=", 8)) fds_wanted = atoi(argv[i] + 8);
 		else if (!strncmp(argv[i], "--record=", 9)) record_path = argv[i] + 9;
 		else if (!strncmp(argv[i], "--log=", 6) || !strcmp(argv[i], "--service")) continue;	/* see main */
 		else if (argv[i][0] == '-') return usage();
@@ -1099,6 +1269,8 @@ static int run(int argc, char **argv)
 		else return usage();
 	}
 	if (stop ? !drive : (!path || (!drive && !test)))
+		return usage();
+	if (fds_wanted < 32 || fds_wanted > MAX_FDS / 2)
 		return usage();
 	if (drive && (!isalpha((unsigned char)drive[0]) || strcmp(drive + 1, ":")))
 		return usage();
@@ -1159,8 +1331,9 @@ static int run(int argc, char **argv)
 		where[4] = toupper((unsigned char)drive[0]);
 
 		fuse_opt_add_arg(&args, "linuxbtrfs");
-		/* whoever starts this may do anything with the files, as with a USB stick */
+		/* everyone who is signed in to this PC may do anything with the files, as with a USB stick */
 		fuse_opt_add_arg(&args, "-ouid=-1,gid=-1,umask=000,rellinks,dothidden");
+		fuse_opt_add_arg(&args, "-oFileSecurity=D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;AU)");
 		fuse_opt_add_arg(&args, "-oExactFileSystemName=btrfs,SectorSize=512,SectorsPerAllocationUnit=8");
 		ch = fuse_mount(where, &args);
 		the_fuse = ch ? fuse_new(ch, &args, &ops, sizeof(ops), NULL) : NULL;

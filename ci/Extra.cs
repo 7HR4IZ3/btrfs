@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -136,6 +137,59 @@ public static partial class More {
         if (listed != n - n / 2) wrong++;
         for (int i = n / 2; i < n; i++) known[Path.Combine(dir, "Entry_" + i + ".Txt")] = Hash(BitConverter.GetBytes(i));
         return sb.Append(" wrong=" + wrong).ToString();
+    }
+
+    // Reads and writes files by mapping them into memory. Windows keeps such files open long after the program is done.
+    public static string Mapped(string dir, int count, int threads) {
+        int wrong = 0;
+        var list = new List<Thread>();
+        for (int t = 0; t < threads; t++) {
+            int id = t;
+            var th = new Thread(delegate() {
+                var r = new Random(900 + id);
+                var model = new Dictionary<string, byte[]>();
+                string mine = Path.Combine(dir, "Part" + id);
+                Directory.CreateDirectory(mine);
+                try {
+                    for (int i = 0; i < count / threads; i++) {
+                        var b = Data(r, r.Next(1, 20000));
+                        string fn = Path.Combine(mine, "Map" + i + ".Dat");
+                        File.WriteAllBytes(fn, b);
+                        model[fn] = b;
+                    }
+                    foreach (int round in new int[] { 1, 2, 3 }) {
+                        int n = 0;
+                        foreach (string fn in new List<string>(model.Keys)) {
+                            var b = model[fn];
+                            bool change = round == 2 && n++ % 3 == 0;
+                            using (var m = MemoryMappedFile.CreateFromFile(fn, FileMode.Open, null, 0, change ? MemoryMappedFileAccess.ReadWrite : MemoryMappedFileAccess.Read))
+                            using (var v = m.CreateViewAccessor(0, b.Length, change ? MemoryMappedFileAccess.ReadWrite : MemoryMappedFileAccess.Read)) {
+                                var now = new byte[b.Length];
+                                v.ReadArray(0, now, 0, now.Length);
+                                if (!Same(now, b)) Interlocked.Increment(ref wrong);
+                                if (change) {   // never flushed, so Windows writes it when it likes, after the file was closed
+                                    int at = r.Next(b.Length);
+                                    for (int k = at; k < b.Length; k++) b[k] ^= 0x5a;
+                                    v.WriteArray(at, b, at, b.Length - at);
+                                }
+                            }
+                            if (round == 2 && n % 7 == 0) {   // renaming must not lose track of it
+                                string to = Path.Combine(mine, "Moved" + n + ".Dat");
+                                File.Move(fn, to);
+                                model.Remove(fn);
+                                model[to] = b;
+                            }
+                        }
+                    }
+                } catch (Exception e) { Note("mapped", e); Interlocked.Increment(ref wrong); }
+                lock (known) foreach (var kv in model) known[kv.Key] = Hash(kv.Value);
+            });
+            th.IsBackground = true;
+            th.Start();
+            list.Add(th);
+        }
+        foreach (var th in list) if (!th.Join(600000)) throw new TimeoutException("a thread is stuck in the driver");
+        return "files=" + count + " wrong=" + wrong;
     }
 
     // For a folder that was deleted on purpose

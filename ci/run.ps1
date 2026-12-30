@@ -28,7 +28,7 @@ Get-Partition -DiskNumber $number | Format-Table PartitionNumber, DriveLetter, T
 $script:runs = 0
 function Start-Drive {
     $script:runs++
-    $a = @('--mem=1024', "--opts=$opts") + $(if ($Scenario -eq 'record') { "--record=$OutDir\record.bin" }) + @($part, $drive)
+    $a = @('--mem=1024', "--opts=$opts") + $(if ($Scenario -eq 'record') { "--record=$OutDir\record.bin" } elseif ($Scenario -eq 'mapped') { '--files=500' }) + @($part, $drive)
     $script:proc = Start-Process $Exe -ArgumentList $a -PassThru -NoNewWindow `
         -RedirectStandardOutput "$out$runs" -RedirectStandardError "$out$runs.err"
     $null = $proc.Handle   # or the exit code is lost
@@ -150,6 +150,11 @@ switch ($Scenario) {
     'large' {
         Step 'one large folder' { [More]::LargeFolder("$w\Large", 20000, 240) }
     }
+    'mapped' {
+        Step 'mapped into memory' { $r = [More]::Mapped("$w\Mapped", 8000, 4); Assert "nothing is wrong: $r" ($r -match ' wrong=0$'); $r }
+        Step 'edit as well'       { [More]::Edit("$w\Edit", @(), 4, 300, 1, $false) }
+        Step 'map more'           { $r = [More]::Mapped("$w\Mapped2", 4000, 4); Assert "nothing is wrong: $r" ($r -match ' wrong=0$'); $r }
+    }
     'copy' {
         $git = 'C:\Program Files\Git'
         Step 'robocopy'         { Copy-Tree $git "$w\Git"; [More]::CompareTree($git, "$w\Git") }
@@ -209,6 +214,7 @@ switch ($Scenario) {
             Start-Service linuxbtrfs-test
             foreach ($j in 1..60) { if (Test-Path "$drive\") { break }; Start-Sleep -Milliseconds 500 }
             $r = [More]::Edit("$w\Service$i", @(), 4, 150, 10 + $i, $false)
+            Assert "everything can be written, but $r" ($r -match 'dropped=0 ')
             [More]::StartChurn("$w\Busy$i")
             Start-Sleep 4
             $t = [Diagnostics.Stopwatch]::StartNew()

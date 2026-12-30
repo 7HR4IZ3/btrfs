@@ -86,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [main, races, zstd, full, crash, large, copy, git, pause]
+        scenario: [main, races, zstd, full, crash, large, mapped, copy, git, pause]
     defaults:
       run:
         shell: pwsh
@@ -173,7 +173,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [main, races, zstd, full, crash, large, copy, git, pause]
+        scenario: [main, races, zstd, full, crash, large, mapped, copy, git, pause]
     env:
       NAME: ${{ matrix.scenario }}
     steps:
