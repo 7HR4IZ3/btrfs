@@ -28,7 +28,7 @@ Get-Partition -DiskNumber $number | Format-Table PartitionNumber, DriveLetter, T
 $script:runs = 0
 function Start-Drive {
     $script:runs++
-    $a = @('--mem=1024', "--opts=$opts") + $(if ($Scenario -eq 'record') { "--record=$OutDir\record.bin" } elseif ($Scenario -eq 'mapped') { '--files=500' }) + @($part, $drive)
+    $a = @('--mem=1024', "--opts=$opts") + $(if ($Scenario -eq 'record') { "--record=$OutDir\record.bin" } elseif ($Scenario -in 'mapped', 'git') { '--files=500' }) + @($part, $drive)
     $script:proc = Start-Process $Exe -ArgumentList $a -PassThru -NoNewWindow `
         -RedirectStandardOutput "$out$runs" -RedirectStandardError "$out$runs.err"
     $null = $proc.Handle   # or the exit code is lost
@@ -152,11 +152,13 @@ switch ($Scenario) {
     }
     'mapped' {
         Step 'mapped into memory' { $r = [More]::Mapped("$w\Mapped", 8000, 4); Assert "nothing is wrong: $r" ($r -match ' wrong=0$'); $r }
+        Step 'many open at once'  { $r = [More]::ManyOpen("$w\Open", 3000, 4, 5000); Assert "nothing is wrong: $r" ($r -match ' wrong=0$'); $r }
         Step 'edit as well'       { [More]::Edit("$w\Edit", @(), 4, 300, 1, $false) }
         Step 'map more'           { $r = [More]::Mapped("$w\Mapped2", 4000, 4); Assert "nothing is wrong: $r" ($r -match ' wrong=0$'); $r }
     }
     'copy' {
         $git = 'C:\Program Files\Git'
+        Step 'robocopy to NTFS' { Copy-Tree $git 'C:\compare'; '(to compare with)' }
         Step 'robocopy'         { Copy-Tree $git "$w\Git"; [More]::CompareTree($git, "$w\Git") }
         Step 'copy on the disk' { Copy-Tree "$w\Git" "$w\Git2"; [More]::CompareTree("$w\Git", "$w\Git2") }
         Step 'delete the copy'  { Run cmd /c rd /s /q "$w\Git"; Assert 'gone' (-not (Test-Path "$w\Git")); [More]::Forget("$w\Git\") }
@@ -265,6 +267,12 @@ elseif ($Scenario -ne 'crash') { "manifest: $([More]::WriteManifest($w, "$OutDir
 
 "memory of the program: $([math]::Round((Get-Process -Id $proc.Id).PrivateMemorySize64 / 1MB)) MB, processor time $([math]::Round($proc.TotalProcessorTime.TotalSeconds)) s" | Tee-Object $log -Append | Out-Host
 Stop-Drive
+if ($Scenario -in 'mapped', 'git') {   # or this didn't test what it's for
+    $m = Select-String -Path "$out*" -Pattern '(\d+) were put aside, and (\d+) opened again' | Select-Object -Last 1
+    "files put aside: $($m.Line)" | Tee-Object $log -Append | Out-Host
+    Assert 'too few files were put aside' ($m -and [int]$m.Matches[0].Groups[1].Value -gt 1000)
+    if ($Scenario -eq 'mapped') { Assert 'too few files were opened again' ([int]$m.Matches[0].Groups[2].Value -gt 1000) }
+}
 Dismount-DiskImage $Image | Out-Null
 'detached cleanly' | Tee-Object $log -Append | Out-Host
 if ($Scenario -eq 'crash') { foreach ($i in 1..3) { Copy-Item $log "$OutDir\cut$i" } }

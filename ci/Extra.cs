@@ -192,6 +192,77 @@ public static partial class More {
         return "files=" + count + " wrong=" + wrong;
     }
 
+    // Keeps many files open at once, and reads, writes, resizes, flushes, renames and deletes them in any order.
+    public static string ManyOpen(string dir, int count, int threads, int ops) {
+        int wrong = 0;
+        var list = new List<Thread>();
+        for (int t = 0; t < threads; t++) {
+            int id = t, mine = count / threads;
+            var th = new Thread(delegate() {
+                var r = new Random(700 + id);
+                var files = new FileStream[mine];
+                var names = new string[mine];
+                var model = new byte[mine][];
+                string at = Path.Combine(dir, "Open" + id);
+                Directory.CreateDirectory(at);
+                try {
+                    for (int i = 0; i < mine; i++) {
+                        names[i] = Path.Combine(at, "File" + i + ".Dat");
+                        model[i] = Data(r, r.Next(1, 5000));
+                        // no buffer, so that every read and write goes to the drive
+                        files[i] = new FileStream(names[i], FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete, 1);
+                        files[i].Write(model[i], 0, model[i].Length);
+                    }
+                    for (int n = 0; n < ops; n++) {
+                        int i = r.Next(mine), op = r.Next(100);
+                        if (files[i] == null) continue;
+                        var f = files[i];
+                        if (op < 45) {
+                            var now = new byte[model[i].Length];
+                            f.Position = 0;
+                            int got = 0, k;
+                            while (got < now.Length && (k = f.Read(now, got, now.Length - got)) > 0) got += k;
+                            if (got != now.Length || f.Length != now.Length || !Same(now, model[i])) Interlocked.Increment(ref wrong);
+                        } else if (op < 75) {
+                            var b = Data(r, r.Next(1, 5000));
+                            int pos = r.Next(model[i].Length + 1);
+                            f.Position = pos;
+                            f.Write(b, 0, b.Length);
+                            if (pos + b.Length > model[i].Length) Array.Resize(ref model[i], pos + b.Length);
+                            Buffer.BlockCopy(b, 0, model[i], pos, b.Length);
+                        } else if (op < 85) {
+                            Array.Resize(ref model[i], r.Next(1, 9000));
+                            f.SetLength(model[i].Length);
+                        } else if (op < 88) {
+                            f.Flush(true);
+                        } else if (op < 97) {
+                            string to = Path.Combine(at, "Moved" + n + ".Dat");
+                            File.Move(names[i], to);
+                            names[i] = to;
+                        } else {
+                            files[i] = null;
+                            File.Delete(names[i]);   // while it's open, so it goes when that ends
+                            f.Dispose();
+                            if (File.Exists(names[i])) Interlocked.Increment(ref wrong);
+                            names[i] = null;
+                        }
+                    }
+                    for (int i = 0; i < mine; i++) {
+                        if (files[i] == null) continue;
+                        files[i].Dispose();
+                        if (!Same(File.ReadAllBytes(names[i]), model[i])) Interlocked.Increment(ref wrong);
+                        lock (known) known[names[i]] = Hash(model[i]);
+                    }
+                } catch (Exception e) { Note("many open", e); Interlocked.Increment(ref wrong); }
+            });
+            th.IsBackground = true;
+            th.Start();
+            list.Add(th);
+        }
+        foreach (var th in list) if (!th.Join(600000)) throw new TimeoutException("a thread is stuck in the driver");
+        return "files=" + count + " wrong=" + wrong;
+    }
+
     // For a folder that was deleted on purpose
     public static void Forget(string prefix) {
         foreach (string k in new List<string>(known.Keys)) if (k.StartsWith(prefix, StringComparison.Ordinal)) known.Remove(k);

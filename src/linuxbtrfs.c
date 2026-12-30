@@ -29,11 +29,56 @@
 static char base[32];			/* where Linux has the filesystem mounted */
 static size_t base_len;
 static struct fuse *the_fuse;
-static volatile LONG flushes;
 static HANDLE stop_event;		/* set to unmount and end */
 
 static HANDLE record = INVALID_HANDLE_VALUE;	/* for tests: every write and flush, in order */
 static SRWLOCK record_lock = SRWLOCK_INIT;
+
+/* ---- how long everything takes, printed at the end ---- */
+
+struct timing {
+	const char *name;
+	volatile LONG64 count, ticks, bytes;
+	volatile LONG64 slowest;
+};
+
+static LONG64 ticks_now(void)
+{
+	LARGE_INTEGER t;
+
+	QueryPerformanceCounter(&t);
+
+	return t.QuadPart;
+}
+
+static void took(struct timing *t, LONG64 start, long long bytes)
+{
+	LONG64 ticks = ticks_now() - start, old = t->slowest;
+
+	InterlockedIncrement64(&t->count);
+	InterlockedAdd64(&t->ticks, ticks);
+	if (bytes > 0)
+		InterlockedAdd64(&t->bytes, bytes);
+	while (ticks > old) {
+		LONG64 seen = InterlockedCompareExchange64(&t->slowest, ticks, old);
+
+		if (seen == old)
+			break;
+		old = seen;
+	}
+}
+
+static void print_timing(const struct timing *t)
+{
+	LARGE_INTEGER f;
+
+	if (!t->count)
+		return;
+	QueryPerformanceFrequency(&f);
+	printf("time: %-9s %8lld x %8.3f ms = %7.1f s, slowest %5.0f ms, %lld MB\n", t->name, t->count,
+	       t->ticks * 1000.0 / f.QuadPart / t->count, (double)t->ticks / f.QuadPart,
+	       t->slowest * 1000.0 / f.QuadPart, t->bytes >> 20);
+}
 
 /* ---- errors: WinFsp wants the numbers that Microsoft's C library uses ---- */
 
@@ -941,29 +986,67 @@ static void *op_init(struct fuse_conn_info *conn)
 	return NULL;
 }
 
+#define TIMED(name, params, args, bytes)					\
+	static struct timing time_##name = { .name = #name };			\
+	static int timed_##name params						\
+	{									\
+		LONG64 start = ticks_now();					\
+		int ret = op_##name args;					\
+										\
+		took(&time_##name, start, bytes);				\
+		return ret;							\
+	}
+
+TIMED(getattr, (const char *path, struct fuse_stat *st), (path, st), 0)
+TIMED(fgetattr, (const char *path, struct fuse_stat *st, struct fuse_file_info *fi), (path, st, fi), 0)
+TIMED(getpath, (const char *path, char *buf, size_t size, struct fuse_file_info *fi), (path, buf, size, fi), 0)
+TIMED(utimens, (const char *path, const struct fuse_timespec tv[2]), (path, tv), 0)
+TIMED(statfs, (const char *path, struct fuse_statvfs *st), (path, st), 0)
+TIMED(create, (const char *path, fuse_mode_t mode, struct fuse_file_info *fi), (path, mode, fi), 0)
+TIMED(open, (const char *path, struct fuse_file_info *fi), (path, fi), 0)
+TIMED(release, (const char *path, struct fuse_file_info *fi), (path, fi), 0)
+TIMED(read, (const char *path, char *buf, size_t size, fuse_off_t off, struct fuse_file_info *fi), (path, buf, size, off, fi), ret)
+TIMED(write, (const char *path, const char *buf, size_t size, fuse_off_t off, struct fuse_file_info *fi), (path, buf, size, off, fi), ret)
+TIMED(fsync, (const char *path, int datasync, struct fuse_file_info *fi), (path, datasync, fi), 0)
+TIMED(truncate, (const char *path, fuse_off_t size), (path, size), 0)
+TIMED(ftruncate, (const char *path, fuse_off_t size, struct fuse_file_info *fi), (path, size, fi), 0)
+TIMED(mkdir, (const char *path, fuse_mode_t mode), (path, mode), 0)
+TIMED(unlink, (const char *path), (path), 0)
+TIMED(rmdir, (const char *path), (path), 0)
+TIMED(rename, (const char *from, const char *to), (from, to), 0)
+TIMED(symlink, (const char *target, const char *path), (target, path), 0)
+TIMED(readlink, (const char *path, char *buf, size_t size), (path, buf, size), 0)
+TIMED(readdir, (const char *path, void *buf, fuse_fill_dir_t fill, fuse_off_t off, struct fuse_file_info *fi), (path, buf, fill, off, fi), 0)
+
+static const struct timing *const timings[] = {
+	&time_getattr, &time_fgetattr, &time_getpath, &time_utimens, &time_statfs, &time_create, &time_open,
+	&time_release, &time_read, &time_write, &time_fsync, &time_truncate, &time_ftruncate, &time_mkdir,
+	&time_unlink, &time_rmdir, &time_rename, &time_symlink, &time_readlink, &time_readdir,
+};
+
 static const struct fuse_operations ops = {
 	.init = op_init,
-	.getattr = op_getattr,
-	.fgetattr = op_fgetattr,
-	.getpath = op_getpath,
-	.utimens = op_utimens,
+	.getattr = timed_getattr,
+	.fgetattr = timed_fgetattr,
+	.getpath = timed_getpath,
+	.utimens = timed_utimens,
 	.chmod = op_chmod,
-	.statfs = op_statfs,
-	.create = op_create,
-	.open = op_open,
-	.release = op_release,
-	.read = op_read,
-	.write = op_write,
-	.fsync = op_fsync,
-	.truncate = op_truncate,
-	.ftruncate = op_ftruncate,
-	.mkdir = op_mkdir,
-	.unlink = op_unlink,
-	.rmdir = op_rmdir,
-	.rename = op_rename,
-	.symlink = op_symlink,
-	.readlink = op_readlink,
-	.readdir = op_readdir,
+	.statfs = timed_statfs,
+	.create = timed_create,
+	.open = timed_open,
+	.release = timed_release,
+	.read = timed_read,
+	.write = timed_write,
+	.fsync = timed_fsync,
+	.truncate = timed_truncate,
+	.ftruncate = timed_ftruncate,
+	.mkdir = timed_mkdir,
+	.unlink = timed_unlink,
+	.rmdir = timed_rmdir,
+	.rename = timed_rename,
+	.symlink = timed_symlink,
+	.readlink = timed_readlink,
+	.readdir = timed_readdir,
 };
 
 /* ---- the disk ---- */
@@ -1034,11 +1117,26 @@ static int do_request(struct lkl_disk disk, struct lkl_blk_req *req)
 			fprintf(stderr, "disk flush failed: error %lu\n", GetLastError());
 			return LKL_DEV_BLK_STATUS_IOERR;
 		}
-		InterlockedIncrement(&flushes);
 		return record_event(2, 0, NULL, 0) ? LKL_DEV_BLK_STATUS_OK : LKL_DEV_BLK_STATUS_IOERR;
 	}
 
 	return LKL_DEV_BLK_STATUS_UNSUP;
+}
+
+static struct timing time_disk[3] = { { .name = "disk read" }, { .name = "disk write" }, { .name = "disk flush" } };
+
+static int timed_request(struct lkl_disk disk, struct lkl_blk_req *req)
+{
+	LONG64 start = ticks_now();
+	long long bytes = 0;
+	int kind = req->type == LKL_DEV_BLK_TYPE_READ ? 0 : req->type == LKL_DEV_BLK_TYPE_WRITE ? 1 : 2, ret;
+
+	for (int i = 0; kind < 2 && i < req->count; i++)
+		bytes += req->buf[i].iov_len;
+	ret = do_request(disk, req);
+	took(&time_disk[kind], start, bytes);
+
+	return ret;
 }
 
 static int disk_request(struct lkl_disk disk, struct lkl_blk_req *req)
@@ -1046,10 +1144,10 @@ static int disk_request(struct lkl_disk disk, struct lkl_blk_req *req)
 	int ret;
 
 	if (record == INVALID_HANDLE_VALUE)
-		return do_request(disk, req);
+		return timed_request(disk, req);
 	/* one at a time, or the order in the record could differ from the real one */
 	AcquireSRWLockExclusive(&record_lock);
-	ret = do_request(disk, req);
+	ret = timed_request(disk, req);
 	ReleaseSRWLockExclusive(&record_lock);
 
 	return ret;
@@ -1362,7 +1460,10 @@ static int run(int argc, char **argv)
 		ret = 1;
 	}
 	CloseHandle(disk.handle);
-	printf("disk flushes: %ld\n", flushes);
+	for (size_t i = 0; i < sizeof(timings) / sizeof(*timings); i++)
+		print_timing(timings[i]);
+	for (int i = 0; i < 3; i++)
+		print_timing(&time_disk[i]);
 	printf("%s\n", ret ? "stopped with errors" : "unmounted cleanly");
 
 	return ret;
